@@ -121,6 +121,41 @@ impl OrderBook {
     }
 }
 
+/// Событие стрима книг для потребителя, которому важно, сшита ли книга с
+/// биржей (`Exchange::stream_orderbook_events_batch`).
+#[derive(Debug, Clone)]
+pub enum BookEvent {
+    /// Дифф книги — то же, что отдаёт `stream_orderbooks_batch`.
+    Book(OrderBook),
+    /// Книги `symbols` с этого момента могут расходиться с биржей. Следующий
+    /// `Book` символа — книга снова сшита (ресинк гейтвея эмитит его diff
+    /// против прежней книги).
+    Stale {
+        exchange: ExchangeId,
+        symbols: Vec<Symbol>,
+        reason: StaleReason,
+    },
+}
+
+/// Почему гейтвей объявил книги несшитыми.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaleReason {
+    /// Оборвалось WS-соединение — все книги шарда.
+    Disconnected,
+    /// Разрыв последовательности одной книги: она ждёт ресинка.
+    SequenceGap,
+}
+
+impl BookEvent {
+    /// Дифф книги; `None` — у `Stale`.
+    pub fn book(self) -> Option<OrderBook> {
+        match self {
+            BookEvent::Book(book) => Some(book),
+            BookEvent::Stale { .. } => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Side { Buy, Sell }
 

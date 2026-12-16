@@ -2,18 +2,6 @@ use crate::types::*;
 use std::pin::Pin;
 use futures::Stream;
 
-#[derive(Debug, Clone)]
-pub enum StreamEvent {
-    OrderBook(OrderBook),
-    Trade(Trade),
-    Candle(Candle),
-    Ticker(Ticker),
-    FundingRate(FundingRate),
-    MarkPrice(MarkPrice),
-    Liquidation(Liquidation),
-    Info(String),
-}
-
 pub type BoxStream<T> = Pin<Box<dyn Stream<Item = T> + Send>>;
 
 pub struct Subscription {
@@ -46,6 +34,37 @@ pub async fn recv_while_open<T, U>(
         futures::future::Either::Left(_) => None,
         futures::future::Either::Right((msg, _)) => msg,
     }
+}
+
+/// Кадр сырого WS-канала гейтвея: данные или отметка обрыва соединения.
+///
+/// Отметка идёт тем же каналом, что данные: всё, что принято до обрыва,
+/// шард книг обработает раньше неё, и `BookEvent::Stale` не обгонит
+/// последние дифы старого соединения.
+#[derive(Debug)]
+pub enum WsFrame<T> {
+    Data(T),
+    /// Цикл чтения вышел в реконнект — соединение оборвалось.
+    Disconnected,
+}
+
+/// Только данные сырого канала — для стримов без книг (сделки, свечи) и
+/// одиночных стримов, которым отметка обрыва не нужна.
+pub fn ws_data<T: Send + 'static>(frames: BoxStream<WsFrame<T>>) -> BoxStream<T> {
+    use futures::StreamExt;
+    Box::pin(frames.filter_map(|frame| async move {
+        match frame {
+            WsFrame::Data(data) => Some(data),
+            WsFrame::Disconnected => None,
+        }
+    }))
+}
+
+/// Только дифы книг — `stream_orderbooks_batch` поверх стрима событий
+/// (`Exchange::stream_orderbook_events_batch`), без `BookEvent::Stale`.
+pub fn books_only(events: BoxStream<BookEvent>) -> BoxStream<OrderBook> {
+    use futures::StreamExt;
+    Box::pin(events.filter_map(|event| async move { event.book() }))
 }
 
 /// Сколько WS-соединение может молчать, прежде чем его сочтут мёртвым.
@@ -188,5 +207,37 @@ mod tests {
         assert_eq!(recv_while_open(&mut raw_rx, &out_tx).await, Some(7));
         let mut s = futures::stream::iter([1u32]);
         assert_eq!(next_while_open(&mut s, &out_tx).await, Some(1));
+    }
+
+    #[tokio::test]
+    async fn filters_drop_disconnect_marks_and_stale_events() {
+        use futures::StreamExt;
+        let frames: BoxStream<WsFrame<u32>> = Box::pin(futures::stream::iter([
+            WsFrame::Data(1),
+            WsFrame::Disconnected,
+            WsFrame::Data(2),
+        ]));
+        assert_eq!(ws_data(frames).collect::<Vec<_>>().await, vec![1, 2]);
+
+        let symbol = Symbol::new("BTC", "USDT");
+        let book = OrderBook {
+            exchange: ExchangeId::BinanceSpot,
+            symbol: symbol.clone(),
+            bids: vec![],
+            asks: vec![],
+            timestamp_ms: 1,
+            sequence: Some(7),
+        };
+        let events: BoxStream<BookEvent> = Box::pin(futures::stream::iter([
+            BookEvent::Stale {
+                exchange: ExchangeId::BinanceSpot,
+                symbols: vec![symbol],
+                reason: StaleReason::Disconnected,
+            },
+            BookEvent::Book(book),
+        ]));
+        let books = books_only(events).collect::<Vec<_>>().await;
+        assert_eq!(books.len(), 1, "Stale прошёл в стрим книг");
+        assert_eq!(books[0].sequence, Some(7));
     }
 }
