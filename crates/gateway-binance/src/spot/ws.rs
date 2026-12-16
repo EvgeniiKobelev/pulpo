@@ -33,8 +33,8 @@ const MAX_BUFFER: usize = 16384;
 /// downstream снял зомби, вместо показа их до следующего успешного re-sync.
 const PURGE_AFTER_FAILURES: u32 = 3;
 
-/// REST endpoint weight за вызов `/api/v3/depth?limit=1000`.
-const DEPTH_WEIGHT: u32 = 20;
+/// REST endpoint weight за вызов `/api/v3/depth?limit=1000` (limit 501–1000).
+const DEPTH_WEIGHT: u32 = 50;
 
 const WS_URL: &str = "wss://stream.binance.com:9443/ws";
 
@@ -669,7 +669,7 @@ fn spawn_bootstrap(symbol: Symbol, rest: Arc<BinanceRest>, snap_tx: mpsc::Sender
             if snap_tx.is_closed() {
                 return;
             }
-            spot_limiter().acquire(DEPTH_WEIGHT).await;
+            spot_limiter().acquire(DEPTH_WEIGHT, 0).await;
             // Пока стояли в очереди лимитера, шард мог выйти — не тратим вес.
             if snap_tx.is_closed() {
                 return;

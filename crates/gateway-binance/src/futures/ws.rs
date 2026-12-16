@@ -696,7 +696,7 @@ fn spawn_bootstrap(
             if snap_tx.is_closed() {
                 return;
             }
-            futures_limiter().acquire(DEPTH_WEIGHT).await;
+            futures_limiter().acquire(DEPTH_WEIGHT, 0).await;
             // Пока стояли в очереди лимитера, шард мог выйти — не тратим вес.
             if snap_tx.is_closed() {
                 return;
