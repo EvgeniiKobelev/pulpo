@@ -32,6 +32,12 @@ const MAX_BUFFER: usize = 16384;
 const PURGE_AFTER_FAILURES: u32 = 3;
 /// Вес REST-снимка стакана в пуле Spot.
 const SNAPSHOT_WEIGHT: u32 = 3;
+/// Пауза перед повтором снимка, оказавшегося старше начала буфера: полный
+/// стакан KuCoin отдаётся из кэша, который обновляется раз в ≈1–1,5 с
+/// (проба 16.12.2026: один `sequence` снимка приходил до 4 раз подряд).
+/// Дальше пауза удваивается до `STALE_SNAPSHOT_RETRY_MAX`.
+const STALE_SNAPSHOT_RETRY: Duration = Duration::from_secs(1);
+const STALE_SNAPSHOT_RETRY_MAX: Duration = Duration::from_secs(8);
 /// KuCoin принимает до 100 символов в одном топике.
 const SYMBOLS_PER_TOPIC: usize = 100;
 
@@ -424,6 +430,9 @@ struct SymbolState {
     resync_count: u32,
     /// Подряд проваленные bootstrap'ы с последнего успешного sync.
     failed_bootstraps: u32,
+    /// Снимки старше начала буфера в текущем цикле бутстрапа (кэш REST) —
+    /// не провалы, задают паузу повтора.
+    stale_snapshots: u32,
 }
 
 impl SymbolState {
@@ -434,8 +443,15 @@ impl SymbolState {
             bootstrap_in_flight: false,
             resync_count: 0,
             failed_bootstraps: 0,
+            stale_snapshots: 0,
         }
     }
+}
+
+/// Пауза перед `n`-м подряд повтором снимка, старшего буфера: 1, 2, 4, 8 с.
+fn stale_snapshot_delay(n: u32) -> Duration {
+    let doublings = n.saturating_sub(1).min(3);
+    (STALE_SNAPSHOT_RETRY * 2u32.pow(doublings)).min(STALE_SNAPSHOT_RETRY_MAX)
 }
 
 /// Результат REST-снимка, доставленный шарду.
@@ -527,7 +543,17 @@ async fn maintain_l2(
             }
 
             Some(snap) = snap_rx.recv() => {
-                handle_snapshot(snap, &mut states, &out_tx, epoch).await;
+                let symbol = snap.symbol.clone();
+                if let Some(delay) = handle_snapshot(snap, &mut states, &out_tx, epoch).await {
+                    spawn_bootstrap(
+                        symbol,
+                        source.clone(),
+                        key_rejected.clone(),
+                        epoch,
+                        delay,
+                        snap_tx.clone(),
+                    );
+                }
             }
 
             Some(symbol) = boot_rx.recv() => {
@@ -536,6 +562,7 @@ async fn maintain_l2(
                     source.clone(),
                     key_rejected.clone(),
                     epoch,
+                    Duration::ZERO,
                     snap_tx.clone(),
                 );
             }
@@ -604,6 +631,7 @@ fn resync_all(
             resynced += 1;
         }
         state.bootstrap_in_flight = false;
+        state.stale_snapshots = 0;
         request_snapshot(state, symbol, boot_tx);
     }
     if resynced > 0 {
@@ -671,9 +699,9 @@ async fn handle_snapshot(
     states: &mut HashMap<Symbol, SymbolState>,
     out_tx: &mpsc::Sender<OrderBook>,
     epoch: u64,
-) {
+) -> Option<Duration> {
     let Some(state) = states.get_mut(&snap.symbol) else {
-        return;
+        return None;
     };
     // Снимок прошлого соединения: пропущенного за обрыв в нём может не быть,
     // а дельты, с которыми его сшивать, остались в старом соединении. Для
@@ -685,11 +713,32 @@ async fn handle_snapshot(
             epoch,
             "KuCoin Spot: snapshot from previous WS connection dropped"
         );
-        return;
+        return None;
     }
     state.bootstrap_in_flight = false;
     if state.book.ready {
-        return;
+        return None;
+    }
+
+    // Снимок старше начала буфера: кэш REST отстаёт от WS, а буфер непрерывен
+    // и сошьётся со следующим, более новым снимком. Буфер храним, к порогу
+    // purge не считаем, повтор — после паузы; флаг полёта остаётся, дельты до
+    // повтора только копятся.
+    if let Some(front) = state.buffer.front() {
+        if front.sequence_start > snap.sequence + 1 {
+            state.stale_snapshots += 1;
+            let delay = stale_snapshot_delay(state.stale_snapshots);
+            debug!(
+                symbol = %snap.symbol,
+                snap_seq = snap.sequence,
+                buffer_start = front.sequence_start,
+                retries = state.stale_snapshots,
+                delay_ms = delay.as_millis() as u64,
+                "KuCoin Spot: snapshot older than buffered deltas, retrying after REST cache refresh"
+            );
+            state.bootstrap_in_flight = true;
+            return Some(delay);
+        }
     }
     let prev_book = std::mem::take(&mut state.book);
 
@@ -747,7 +796,8 @@ async fn handle_snapshot(
         // Книга остаётся не-ready, bootstrap перезапустит следующее сообщение.
         state.book = prev_book;
         state.buffer.clear();
-        return;
+        state.stale_snapshots = 0;
+        return None;
     }
 
     info!(
@@ -756,11 +806,13 @@ async fn handle_snapshot(
         levels_asks = new_book.asks.len(),
         sequence = new_book.last_update_id,
         was_resync = prev_book.last_update_id > 0,
+        stale_snapshots = state.stale_snapshots,
         "KuCoin Spot: local book initialized"
     );
     state.book = new_book;
     state.resync_count = 0;
     state.failed_bootstraps = 0;
+    state.stale_snapshots = 0;
 
     let ob = if prev_book.last_update_id > 0 {
         let (bids, asks) = state.book.diff_against_prev(&prev_book, TOP_LEVELS);
@@ -778,6 +830,7 @@ async fn handle_snapshot(
             .to_orderbook(EXCHANGE, snap.symbol, last_event_time, TOP_LEVELS)
     };
     let _ = out_tx.send(ob).await;
+    None
 }
 
 /// Источник REST-снимков бутстрапа: в проде — `KucoinRest`, в тестах — фейк.
@@ -805,6 +858,7 @@ fn spawn_bootstrap(
     source: Arc<dyn SnapshotSource>,
     key_rejected: Arc<AtomicBool>,
     epoch: u64,
+    delay: Duration,
     snap_tx: mpsc::Sender<SnapshotMsg>,
 ) {
     tokio::spawn(bootstrap_snapshot(
@@ -812,6 +866,7 @@ fn spawn_bootstrap(
         source,
         key_rejected,
         epoch,
+        delay,
         snap_tx,
     ));
 }
@@ -822,14 +877,19 @@ fn spawn_bootstrap(
 /// конца WS-соединения снимки всех книг шарда берутся публичные
 /// (`level2_100`, как без ключа) и сразу, без паузы; один `warn!` на
 /// соединение. 429 (квота пула Spot) и прочие ошибки — экспоненциальный
-/// backoff без отката.
+/// backoff без отката. `delay` — пауза перед первым запросом (повтор после
+/// снимка старше буфера ждёт обновления кэша REST).
 async fn bootstrap_snapshot(
     symbol: Symbol,
     source: Arc<dyn SnapshotSource>,
     key_rejected: Arc<AtomicBool>,
     epoch: u64,
+    delay: Duration,
     snap_tx: mpsc::Sender<SnapshotMsg>,
 ) {
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
     let mut backoff = Duration::from_secs(1);
     loop {
         // Шард вышел — снимок больше некому применять.
@@ -1015,8 +1075,9 @@ mod resync_tests {
         assert_eq!(initial.asks.len(), 2);
     }
 
-    /// Регрессия: дыра внутри буфера или снимок старше буфера не ложатся в
-    /// книгу — bootstrap проваливается и будет перезапрошен.
+    /// Регрессия: дыра внутри буфера не ложится в книгу — bootstrap
+    /// проваливается (счёт к purge), буфер очищается, снимок перезапросит
+    /// следующее сообщение.
     #[tokio::test]
     async fn regression_unstitched_buffer_fails_bootstrap() {
         let (out_tx, _out_rx) = mpsc::channel::<OrderBook>(16);
@@ -1025,18 +1086,107 @@ mod resync_tests {
         hole.buffer.push_back(diff(998, S0 + 3, vec![]));
         hole.buffer.push_back(diff(S0 + 8, S0 + 9, vec![]));
         let mut states = HashMap::from([(btc(), hole)]);
-        handle_snapshot(snapshot(S0, vec![]), &mut states, &out_tx, 0).await;
+        let retry = handle_snapshot(snapshot(S0, vec![]), &mut states, &out_tx, 0).await;
+        assert_eq!(retry, None);
         assert!(
             !states[&btc()].book.ready,
             "дыра внутри буфера легла в книгу"
         );
         assert_eq!(states[&btc()].failed_bootstraps, 1);
+        assert!(states[&btc()].buffer.is_empty());
+        assert!(!states[&btc()].bootstrap_in_flight);
+    }
 
-        let mut too_old = SymbolState::new();
-        too_old.buffer.push_back(diff(S0 + 5, S0 + 6, vec![]));
-        let mut states = HashMap::from([(btc(), too_old)]);
-        handle_snapshot(snapshot(S0, vec![]), &mut states, &out_tx, 0).await;
-        assert!(!states[&btc()].book.ready, "снимок старше буфера принят");
+    /// Регрессия: снимок старше начала буфера (кэш REST отстаёт от WS на
+    /// ≈1–1,5 с, проба 16.12: 39 повторов на 10 книг) — не провал. Буфер
+    /// цел, к purge не считается, дельты до повтора только копятся, повтор —
+    /// через паузу, растущую вдвое; более новый снимок сшивается с тем же
+    /// буфером и эмитится.
+    #[tokio::test]
+    async fn regression_snapshot_older_than_buffer_keeps_buffer() {
+        let (out_tx, mut out_rx) = mpsc::channel::<OrderBook>(16);
+        let (boot_tx, mut boot_rx) = mpsc::unbounded_channel::<Symbol>();
+        let mut st = SymbolState::new();
+        st.bootstrap_in_flight = true;
+        st.buffer.push_back(diff(
+            S0 + 5,
+            S0 + 6,
+            vec![change(dec!(73), dec!(2), S0 + 6)],
+        ));
+        let mut states = HashMap::from([(btc(), st)]);
+
+        let retry = handle_snapshot(snapshot(S0, vec![]), &mut states, &out_tx, 0).await;
+        assert_eq!(retry, Some(STALE_SNAPSHOT_RETRY));
+        let st = &states[&btc()];
+        assert!(!st.book.ready);
+        assert_eq!(st.buffer.len(), 1, "буфер сохранён");
+        assert_eq!(st.failed_bootstraps, 0, "к purge не считается");
+        assert!(st.bootstrap_in_flight, "повтор уже назначен");
+
+        handle_l2_update(
+            &update(S0 + 7, S0 + 7, &[("71", "4", S0 + 7)]),
+            &mut states,
+            &out_tx,
+            &boot_tx,
+        )
+        .await;
+        assert!(
+            boot_rx.try_recv().is_err(),
+            "дельта не запускает запрос сразу"
+        );
+        assert_eq!(states[&btc()].buffer.len(), 2);
+
+        let retry = handle_snapshot(snapshot(S0 + 2, vec![]), &mut states, &out_tx, 0).await;
+        assert_eq!(retry, Some(STALE_SNAPSHOT_RETRY * 2), "пауза растёт");
+        assert!(out_rx.try_recv().is_err());
+
+        let retry = handle_snapshot(
+            snapshot(S0 + 4, vec![(dec!(71), dec!(5))]),
+            &mut states,
+            &out_tx,
+            0,
+        )
+        .await;
+        assert_eq!(retry, None);
+        let st = &states[&btc()];
+        assert!(st.book.ready, "новый снимок сшился с сохранённым буфером");
+        assert_eq!(st.book.last_update_id, S0 + 7);
+        assert_eq!(st.book.asks.get(&dec!(73)), Some(&dec!(2)));
+        assert_eq!(st.book.asks.get(&dec!(71)), Some(&dec!(4)));
+        assert_eq!(st.stale_snapshots, 0);
+        assert!(out_rx.try_recv().is_ok(), "книга эмитится");
+    }
+
+    /// Повтор снимка после паузы уходит в REST не раньше паузы.
+    #[tokio::test(start_paused = true)]
+    async fn delayed_snapshot_waits_before_rest() {
+        let fake = FakeRest::new(vec![]);
+        let key_rejected = Arc::new(AtomicBool::new(false));
+        let (snap_tx, mut snap_rx) = mpsc::channel::<SnapshotMsg>(4);
+        let task = tokio::spawn(bootstrap_snapshot(
+            btc(),
+            fake.clone(),
+            key_rejected,
+            0,
+            STALE_SNAPSHOT_RETRY,
+            snap_tx,
+        ));
+        tokio::task::yield_now().await;
+
+        tokio::time::advance(STALE_SNAPSHOT_RETRY - Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(fake.calls(), (0, 0), "запрос раньше паузы");
+
+        tokio::time::advance(Duration::from_millis(2)).await;
+        task.await.expect("bootstrap task");
+        assert_eq!(fake.calls(), (1, 0));
+        assert!(snap_rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn stale_snapshot_delay_doubles_to_cap() {
+        let delays: Vec<u64> = (1..=6).map(|n| stale_snapshot_delay(n).as_secs()).collect();
+        assert_eq!(delays, vec![1, 2, 4, 8, 8, 8]);
     }
 
     /// Регрессия: разрыв `sequenceStart` в живом потоке запрашивает один
@@ -1286,6 +1436,7 @@ mod resync_tests {
             fake.clone(),
             key_rejected.clone(),
             0,
+            Duration::ZERO,
             snap_tx.clone(),
         )
         .await;
@@ -1312,6 +1463,7 @@ mod resync_tests {
             fake.clone(),
             key_rejected.clone(),
             0,
+            Duration::ZERO,
             snap_tx.clone(),
         )
         .await;
@@ -1323,7 +1475,15 @@ mod resync_tests {
             !key_rejected.load(Ordering::Relaxed),
             "новое соединение — снова ключ"
         );
-        bootstrap_snapshot(btc(), fake.clone(), key_rejected.clone(), 0, snap_tx).await;
+        bootstrap_snapshot(
+            btc(),
+            fake.clone(),
+            key_rejected.clone(),
+            0,
+            Duration::ZERO,
+            snap_tx,
+        )
+        .await;
         assert_eq!(fake.calls(), (2, 2));
     }
 
@@ -1339,7 +1499,15 @@ mod resync_tests {
         let key_rejected = Arc::new(AtomicBool::new(false));
         let (snap_tx, mut snap_rx) = mpsc::channel::<SnapshotMsg>(4);
 
-        bootstrap_snapshot(btc(), fake.clone(), key_rejected.clone(), 0, snap_tx).await;
+        bootstrap_snapshot(
+            btc(),
+            fake.clone(),
+            key_rejected.clone(),
+            0,
+            Duration::ZERO,
+            snap_tx,
+        )
+        .await;
         let snap = snap_rx.try_recv().expect("снимок после повтора");
         assert_eq!(snap.sequence, S0);
         assert_eq!(
