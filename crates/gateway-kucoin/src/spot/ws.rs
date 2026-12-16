@@ -100,10 +100,12 @@ async fn get_ws_url(config: &ExchangeConfig) -> Result<(String, u64)> {
 // Core WS loop
 // ---------------------------------------------------------------------------
 
+/// Сообщения идут как `WsFrame::Data`; на каждом обрыве, перед реконнектом, —
+/// одна отметка `WsFrame::Disconnected`.
 async fn run_ws_loop(
     config: ExchangeConfig,
     topics: Vec<String>,
-    tx: mpsc::Sender<KucoinWsMessage>,
+    tx: mpsc::Sender<WsFrame<KucoinWsMessage>>,
 ) {
     let mut backoff = Duration::from_secs(1);
 
@@ -198,7 +200,7 @@ async fn run_ws_loop(
                                 if ws_msg.msg_type != "message" && ws_msg.msg_type != "welcome" {
                                     continue;
                                 }
-                                if tx.send(ws_msg).await.is_err() {
+                                if tx.send(WsFrame::Data(ws_msg)).await.is_err() {
                                     debug!("KuCoin WS receiver dropped");
                                     return;
                                 }
@@ -232,6 +234,11 @@ async fn run_ws_loop(
             }
         }
 
+        // Отметка обрыва — после всех принятых сообщений: шард объявит свои
+        // книги несшитыми до ресинка по `welcome` нового соединения.
+        if tx.send(WsFrame::Disconnected).await.is_err() {
+            break;
+        }
         if tx.is_closed() {
             break;
         }
@@ -245,8 +252,8 @@ async fn run_ws_loop(
 fn subscribe_and_stream(
     config: &ExchangeConfig,
     topics: Vec<String>,
-) -> mpsc::Receiver<KucoinWsMessage> {
-    let (tx, rx) = mpsc::channel::<KucoinWsMessage>(1024);
+) -> mpsc::Receiver<WsFrame<KucoinWsMessage>> {
+    let (tx, rx) = mpsc::channel::<WsFrame<KucoinWsMessage>>(1024);
     let cfg = config.clone();
     tokio::spawn(async move {
         run_ws_loop(cfg, topics, tx).await;
@@ -263,7 +270,9 @@ pub async fn stream_orderbook(
     config: &ExchangeConfig,
     symbol: &Symbol,
 ) -> Result<BoxStream<OrderBook>> {
-    stream_orderbooks_batch(config, std::slice::from_ref(symbol)).await
+    Ok(books_only(
+        stream_orderbook_events_batch(config, std::slice::from_ref(symbol)).await?,
+    ))
 }
 
 /// Stream real-time trades for a single symbol.
@@ -277,7 +286,10 @@ pub async fn stream_trades(
 
     let (tx_out, rx_out) = mpsc::channel::<Trade>(256);
     tokio::spawn(async move {
-        while let Some(msg) = recv_while_open(&mut rx, &tx_out).await {
+        while let Some(frame) = recv_while_open(&mut rx, &tx_out).await {
+            let WsFrame::Data(msg) = frame else {
+                continue;
+            };
             if let Some(data) = msg.data {
                 if let Ok(trade_data) = serde_json::from_value::<KucoinWsTradeData>(data) {
                     let trade = trade_data.into_trade();
@@ -305,7 +317,10 @@ pub async fn stream_candles(
 
     let (tx_out, rx_out) = mpsc::channel::<Candle>(256);
     tokio::spawn(async move {
-        while let Some(msg) = recv_while_open(&mut rx, &tx_out).await {
+        while let Some(frame) = recv_while_open(&mut rx, &tx_out).await {
+            let WsFrame::Data(msg) = frame else {
+                continue;
+            };
             if let Some(data) = msg.data {
                 if let Ok(candle_data) = serde_json::from_value::<KucoinWsCandleData>(data) {
                     if let Some(candle) = candle_data.into_candle() {
@@ -362,10 +377,13 @@ fn batch_topics(prefix: &str, symbols: &[Symbol]) -> Vec<String> {
 /// 5. На initial sync эмитим top-1000, каждая дельта — `OrderBook` с
 ///    пришедшими уровнями (qty=0 — удаление).
 /// 6. Ресинк (разрыв, переподключение WS) эмитит diff против прежней книги.
-pub async fn stream_orderbooks_batch(
+/// 7. Обрыв соединения — `BookEvent::Stale` всех книг, разрыв и purge —
+///    `Stale` символа. Следующий `Book` символа — книга снова сшита
+///    (REST-ресинк).
+pub async fn stream_orderbook_events_batch(
     config: &ExchangeConfig,
     symbols: &[Symbol],
-) -> Result<BoxStream<OrderBook>> {
+) -> Result<BoxStream<BookEvent>> {
     if symbols.is_empty() {
         return Ok(Box::pin(futures::stream::empty()));
     }
@@ -384,7 +402,7 @@ pub async fn stream_orderbooks_batch(
         );
     }
     let rx = subscribe_and_stream(config, topics);
-    let (out_tx, out_rx) = mpsc::channel::<OrderBook>(8192);
+    let (out_tx, out_rx) = mpsc::channel::<BookEvent>(8192);
     tokio::spawn(maintain_l2(rx, out_tx, rest));
 
     Ok(Box::pin(ReceiverStream::new(out_rx)))
@@ -406,7 +424,10 @@ pub async fn stream_trades_batch(
 
     let (tx_out, rx_out) = mpsc::channel::<Trade>(256);
     tokio::spawn(async move {
-        while let Some(msg) = recv_while_open(&mut rx, &tx_out).await {
+        while let Some(frame) = recv_while_open(&mut rx, &tx_out).await {
+            let WsFrame::Data(msg) = frame else {
+                continue;
+            };
             if let Some(data) = msg.data {
                 if let Ok(trade_data) = serde_json::from_value::<KucoinWsTradeData>(data) {
                     let trade = trade_data.into_trade();
@@ -547,10 +568,10 @@ fn apply_l2(book: &mut LocalOrderBook, diff: &L2Diff) -> L2Apply {
 }
 
 /// Maintain loop одного WS-соединения: сообщения `/market/level2`, запросы
-/// и результаты REST-снимков, эмит `OrderBook`.
+/// и результаты REST-снимков, эмит `BookEvent`.
 async fn maintain_l2(
-    mut rx: mpsc::Receiver<KucoinWsMessage>,
-    out_tx: mpsc::Sender<OrderBook>,
+    mut rx: mpsc::Receiver<WsFrame<KucoinWsMessage>>,
+    out_tx: mpsc::Sender<BookEvent>,
     source: Arc<dyn SnapshotSource>,
 ) {
     let mut states: HashMap<Symbol, SymbolState> = HashMap::new();
@@ -601,9 +622,16 @@ async fn maintain_l2(
             }
 
             msg = rx.recv() => {
-                let Some(msg) = msg else {
+                let Some(frame) = msg else {
                     debug!("KuCoin Spot maintain shard: ws stream ended");
                     return;
+                };
+                let msg = match frame {
+                    WsFrame::Data(msg) => msg,
+                    WsFrame::Disconnected => {
+                        send_disconnected(&states, &out_tx).await;
+                        continue;
+                    }
                 };
                 if msg.msg_type == "welcome" {
                     resync_all(&mut states, &boot_tx, &key_rejected, &mut epoch);
@@ -619,6 +647,25 @@ async fn maintain_l2(
             }
         }
     }
+}
+
+/// Соединение оборвалось: книги с этого момента могут расходиться с биржей.
+/// Состояние не трогаем — `welcome` нового соединения отправит их в
+/// REST-ресинк (`resync_all`).
+async fn send_disconnected(
+    states: &HashMap<Symbol, SymbolState>,
+    out_tx: &mpsc::Sender<BookEvent>,
+) {
+    if states.is_empty() {
+        return;
+    }
+    let _ = out_tx
+        .send(BookEvent::Stale {
+            exchange: EXCHANGE,
+            symbols: states.keys().cloned().collect(),
+            reason: StaleReason::Disconnected,
+        })
+        .await;
 }
 
 fn buffer_diff(state: &mut SymbolState, diff: L2Diff) {
@@ -683,7 +730,7 @@ fn resync_all(
 async fn handle_l2_update(
     update: &KucoinWsL2Update,
     states: &mut HashMap<Symbol, SymbolState>,
-    out_tx: &mpsc::Sender<OrderBook>,
+    out_tx: &mpsc::Sender<BookEvent>,
     boot_tx: &mpsc::UnboundedSender<SnapshotRequest>,
 ) {
     let symbol = kucoin_pair_to_unified(&update.symbol);
@@ -714,6 +761,14 @@ async fn handle_l2_update(
             state.buffer.clear();
             state.buffer.push_back(diff);
             request_snapshot(state, &symbol, Duration::ZERO, boot_tx);
+            // До ресинка шард по символу молчит — книга потребителя не сшита.
+            let _ = out_tx
+                .send(BookEvent::Stale {
+                    exchange: EXCHANGE,
+                    symbols: vec![symbol],
+                    reason: StaleReason::SequenceGap,
+                })
+                .await;
         }
         L2Apply::Applied { bids, asks } => {
             if bids.is_empty() && asks.is_empty() {
@@ -727,7 +782,7 @@ async fn handle_l2_update(
                 timestamp_ms: diff.time,
                 sequence: Some(diff.sequence_end),
             };
-            let _ = out_tx.send(ob).await;
+            let _ = out_tx.send(BookEvent::Book(ob)).await;
         }
     }
 }
@@ -735,7 +790,7 @@ async fn handle_l2_update(
 async fn handle_snapshot(
     snap: SnapshotMsg,
     states: &mut HashMap<Symbol, SymbolState>,
-    out_tx: &mpsc::Sender<OrderBook>,
+    out_tx: &mpsc::Sender<BookEvent>,
     epoch: u64,
 ) -> Option<Duration> {
     let Some(state) = states.get_mut(&snap.symbol) else {
@@ -828,7 +883,16 @@ async fn handle_snapshot(
                     timestamp_ms: 0,
                     sequence: Some(prev_book.last_update_id),
                 };
-                let _ = out_tx.send(ob).await;
+                let _ = out_tx.send(BookEvent::Book(ob)).await;
+                // Пустая книга — не сшитая: следующий `Book` символа после
+                // отметки — снова успешный ресинк.
+                let _ = out_tx
+                    .send(BookEvent::Stale {
+                        exchange: EXCHANGE,
+                        symbols: vec![snap.symbol.clone()],
+                        reason: StaleReason::SequenceGap,
+                    })
+                    .await;
             }
             // Потребитель книгу снял — книга гейтвея тоже пуста, но с прежним
             // номером: следующий успешный снимок пойдёт веткой ресинка, и
@@ -874,7 +938,7 @@ async fn handle_snapshot(
             .book
             .to_orderbook(EXCHANGE, snap.symbol, last_event_time, TOP_LEVELS)
     };
-    let _ = out_tx.send(ob).await;
+    let _ = out_tx.send(BookEvent::Book(ob)).await;
     None
 }
 
@@ -1068,8 +1132,23 @@ mod resync_tests {
         }
     }
 
+    /// Ожидаемая отметка `Stale` по BTC.
+    fn assert_stale(event: Option<BookEvent>, reason: StaleReason) {
+        match event {
+            Some(BookEvent::Stale {
+                symbols,
+                reason: got,
+                ..
+            }) => {
+                assert_eq!(symbols, vec![btc()]);
+                assert_eq!(got, reason);
+            }
+            other => panic!("ждали Stale({reason:?}), пришло {other:?}"),
+        }
+    }
+
     /// Шард с готовой книгой: снимок `S0` с асками 71×5 и 72×1.
-    async fn ready_states(out_tx: &mpsc::Sender<OrderBook>) -> HashMap<Symbol, SymbolState> {
+    async fn ready_states(out_tx: &mpsc::Sender<BookEvent>) -> HashMap<Symbol, SymbolState> {
         let mut states = HashMap::from([(btc(), SymbolState::new())]);
         handle_snapshot(
             snapshot(S0, vec![(dec!(71), dec!(5)), (dec!(72), dec!(1))]),
@@ -1103,7 +1182,7 @@ mod resync_tests {
             vec![change(dec!(72), dec!(0), S0 + 3)],
         ));
         let mut states = HashMap::from([(btc(), st)]);
-        let (out_tx, mut out_rx) = mpsc::channel::<OrderBook>(16);
+        let (out_tx, mut out_rx) = mpsc::channel::<BookEvent>(16);
 
         handle_snapshot(
             snapshot(S0, vec![(dec!(71), dec!(5)), (dec!(72), dec!(1))]),
@@ -1123,7 +1202,11 @@ mod resync_tests {
         );
         assert_eq!(book.asks.get(&dec!(73)), Some(&dec!(2)));
         assert!(!book.asks.contains_key(&dec!(72)));
-        let initial = out_rx.try_recv().expect("initial top emitted");
+        let initial = out_rx
+            .try_recv()
+            .ok()
+            .and_then(BookEvent::book)
+            .expect("initial top emitted");
         assert_eq!(initial.asks.len(), 2);
     }
 
@@ -1132,7 +1215,7 @@ mod resync_tests {
     /// следующее сообщение.
     #[tokio::test]
     async fn regression_unstitched_buffer_fails_bootstrap() {
-        let (out_tx, _out_rx) = mpsc::channel::<OrderBook>(16);
+        let (out_tx, _out_rx) = mpsc::channel::<BookEvent>(16);
 
         let mut hole = SymbolState::new();
         hole.buffer.push_back(diff(998, S0 + 3, vec![]));
@@ -1156,7 +1239,7 @@ mod resync_tests {
     /// буфером и эмитится.
     #[tokio::test]
     async fn regression_snapshot_older_than_buffer_keeps_buffer() {
-        let (out_tx, mut out_rx) = mpsc::channel::<OrderBook>(16);
+        let (out_tx, mut out_rx) = mpsc::channel::<BookEvent>(16);
         let (boot_tx, mut boot_rx) = mpsc::unbounded_channel::<SnapshotRequest>();
         let mut st = SymbolState::new();
         st.bootstrap_in_flight = true;
@@ -1252,14 +1335,14 @@ mod resync_tests {
             Ok(rest_book(S0)),
             Ok(rest_book(S0 + 12)),
         ]);
-        let (ws_tx, ws_rx) = mpsc::channel::<KucoinWsMessage>(16);
-        let (out_tx, mut out_rx) = mpsc::channel::<OrderBook>(64);
+        let (ws_tx, ws_rx) = mpsc::channel::<WsFrame<KucoinWsMessage>>(16);
+        let (out_tx, mut out_rx) = mpsc::channel::<BookEvent>(64);
         let shard = tokio::spawn(maintain_l2(ws_rx, out_tx, fake.clone()));
-        let welcome = || ws_message(json!({"id": "1", "type": "welcome"}));
+        let welcome = || WsFrame::Data(ws_message(json!({"id": "1", "type": "welcome"})));
 
         ws_tx.send(welcome()).await.expect("shard alive");
         ws_tx
-            .send(ws_l2(S0 + 1, S0 + 1, &[("71", "4", S0 + 1)]))
+            .send(WsFrame::Data(ws_l2(S0 + 1, S0 + 1, &[("71", "4", S0 + 1)])))
             .await
             .expect("shard alive");
         settle().await;
@@ -1274,7 +1357,11 @@ mod resync_tests {
 
         // Поток нового соединения начинается позже снимка + 1.
         ws_tx
-            .send(ws_l2(S0 + 10, S0 + 11, &[("73", "2", S0 + 11)]))
+            .send(WsFrame::Data(ws_l2(
+                S0 + 10,
+                S0 + 11,
+                &[("73", "2", S0 + 11)],
+            )))
             .await
             .expect("shard alive");
         tokio::time::advance(Duration::from_millis(2)).await;
@@ -1288,8 +1375,49 @@ mod resync_tests {
         tokio::time::advance(STALE_SNAPSHOT_RETRY).await;
         settle().await;
         assert_eq!(fake.calls(), (3, 0));
-        let resync = out_rx.try_recv().expect("ресинк эмитится");
+        let resync = out_rx
+            .try_recv()
+            .ok()
+            .and_then(BookEvent::book)
+            .expect("ресинк эмитится");
         assert_eq!(resync.sequence, Some(S0 + 12));
+
+        drop(ws_tx);
+        shard.await.expect("shard exits");
+    }
+
+    /// Обрыв соединения: книги шарда объявлены несшитыми раньше `welcome`
+    /// нового соединения.
+    #[tokio::test(start_paused = true)]
+    async fn disconnect_marks_all_shard_books_stale() {
+        let fake = FakeRest::new(vec![Ok(rest_book(S0))]);
+        let (ws_tx, ws_rx) = mpsc::channel::<WsFrame<KucoinWsMessage>>(16);
+        let (out_tx, mut out_rx) = mpsc::channel::<BookEvent>(64);
+        let shard = tokio::spawn(maintain_l2(ws_rx, out_tx, fake.clone()));
+
+        ws_tx
+            .send(WsFrame::Data(ws_message(
+                json!({"id": "1", "type": "welcome"}),
+            )))
+            .await
+            .expect("shard alive");
+        ws_tx
+            .send(WsFrame::Data(ws_l2(S0 + 1, S0 + 1, &[("71", "4", S0 + 1)])))
+            .await
+            .expect("shard alive");
+        settle().await;
+        assert!(
+            matches!(out_rx.try_recv(), Ok(BookEvent::Book(_))),
+            "книга холодного старта"
+        );
+
+        ws_tx
+            .send(WsFrame::Disconnected)
+            .await
+            .expect("shard alive");
+        settle().await;
+        assert_stale(out_rx.try_recv().ok(), StaleReason::Disconnected);
+        assert!(out_rx.try_recv().is_err());
 
         drop(ws_tx);
         shard.await.expect("shard exits");
@@ -1331,7 +1459,7 @@ mod resync_tests {
     /// REST-снимок и до него не эмитит; следующие сообщения буферизуются.
     #[tokio::test]
     async fn regression_live_gap_requests_snapshot_once() {
-        let (out_tx, mut out_rx) = mpsc::channel::<OrderBook>(16);
+        let (out_tx, mut out_rx) = mpsc::channel::<BookEvent>(16);
         let (boot_tx, mut boot_rx) = mpsc::unbounded_channel::<SnapshotRequest>();
         let mut states = ready_states(&out_tx).await;
         out_rx.try_recv().expect("initial top");
@@ -1343,7 +1471,11 @@ mod resync_tests {
             &boot_tx,
         )
         .await;
-        let live = out_rx.try_recv().expect("сшитая дельта эмитится");
+        let live = out_rx
+            .try_recv()
+            .ok()
+            .and_then(BookEvent::book)
+            .expect("сшитая дельта эмитится");
         assert_eq!(live.sequence, Some(S0 + 1));
         assert!(boot_rx.try_recv().is_err());
 
@@ -1354,6 +1486,7 @@ mod resync_tests {
             &boot_tx,
         )
         .await;
+        assert_stale(out_rx.try_recv().ok(), StaleReason::SequenceGap);
         assert!(
             out_rx.try_recv().is_err(),
             "после разрыва книга не эмитится"
@@ -1369,6 +1502,7 @@ mod resync_tests {
         )
         .await;
         assert!(boot_rx.try_recv().is_err(), "один снимок на цикл ресинка");
+        assert!(out_rx.try_recv().is_err(), "одна отметка на разрыв");
         assert_eq!(states[&btc()].buffer.len(), 2);
     }
 
@@ -1377,7 +1511,7 @@ mod resync_tests {
     /// скрещивал книгу до ресинка. Следующее сообщение сшивается без разрыва.
     #[tokio::test]
     async fn regression_zero_price_change_moves_sequence_only() {
-        let (out_tx, mut out_rx) = mpsc::channel::<OrderBook>(16);
+        let (out_tx, mut out_rx) = mpsc::channel::<BookEvent>(16);
         let (boot_tx, mut boot_rx) = mpsc::unbounded_channel::<SnapshotRequest>();
         let mut states = ready_states(&out_tx).await;
         out_rx.try_recv().expect("initial top");
@@ -1406,19 +1540,32 @@ mod resync_tests {
         )
         .await;
         assert!(boot_rx.try_recv().is_err(), "разрыва нет");
-        let live = out_rx.try_recv().expect("следующее изменение эмитится");
+        let live = out_rx
+            .try_recv()
+            .ok()
+            .and_then(BookEvent::book)
+            .expect("следующее изменение эмитится");
         assert_eq!(live.sequence, Some(S0 + 2));
     }
 
-    /// Зеркало потребителя: применяет все эмиты гейтвея как дифы.
-    fn drain_into(mirror: &mut LocalOrderBook, out_rx: &mut mpsc::Receiver<OrderBook>) {
-        while let Ok(ob) = out_rx.try_recv() {
-            mirror.apply_diff(
-                ob.bids.iter().map(|l| (l.price, l.qty)),
-                ob.asks.iter().map(|l| (l.price, l.qty)),
-                ob.sequence.unwrap_or(0),
-            );
+    /// Зеркало потребителя: применяет все эмиты гейтвея как дифы; возвращает
+    /// всё принятое по порядку.
+    fn drain_into(
+        mirror: &mut LocalOrderBook,
+        out_rx: &mut mpsc::Receiver<BookEvent>,
+    ) -> Vec<BookEvent> {
+        let mut events = Vec::new();
+        while let Ok(event) = out_rx.try_recv() {
+            if let BookEvent::Book(ob) = &event {
+                mirror.apply_diff(
+                    ob.bids.iter().map(|l| (l.price, l.qty)),
+                    ob.asks.iter().map(|l| (l.price, l.qty)),
+                    ob.sequence.unwrap_or(0),
+                );
+            }
+            events.push(event);
         }
+        events
     }
 
     /// Регрессия: после purge (три несшитых снимка подряд) потребитель снял
@@ -1428,7 +1575,7 @@ mod resync_tests {
     /// том числе когда книга на бирже не изменилась.
     #[tokio::test]
     async fn regression_resync_after_purge_restores_consumer_book() {
-        let (out_tx, mut out_rx) = mpsc::channel::<OrderBook>(64);
+        let (out_tx, mut out_rx) = mpsc::channel::<BookEvent>(64);
         let (boot_tx, _boot_rx) = mpsc::unbounded_channel::<SnapshotRequest>();
         let mut states = ready_states(&out_tx).await;
         let mut mirror = LocalOrderBook::new();
@@ -1443,11 +1590,15 @@ mod resync_tests {
             st.buffer.push_back(diff(S0 + 8, S0 + 9, vec![]));
             handle_snapshot(snapshot(S0 + 1, same_book()), &mut states, &out_tx, 0).await;
         }
-        drain_into(&mut mirror, &mut out_rx);
+        let events = drain_into(&mut mirror, &mut out_rx);
         assert!(
             mirror.bids.is_empty() && mirror.asks.is_empty(),
             "purge снял книгу у потребителя"
         );
+        // Пустая книга не сшита — за purge идёт отметка.
+        let (last, rest) = events.split_last().expect("purge и отметка");
+        assert!(matches!(rest.last(), Some(BookEvent::Book(_))));
+        assert_stale(Some(last.clone()), StaleReason::SequenceGap);
 
         states.get_mut(&btc()).expect("symbol state").buffer.clear();
         handle_snapshot(snapshot(S0 + 20, same_book()), &mut states, &out_tx, 0).await;
@@ -1465,12 +1616,13 @@ mod resync_tests {
     /// уровень приходит с qty=0.
     #[tokio::test]
     async fn regression_resync_emits_diff_against_prev() {
-        let (out_tx, mut out_rx) = mpsc::channel::<OrderBook>(16);
+        let (out_tx, mut out_rx) = mpsc::channel::<BookEvent>(16);
         let (boot_tx, _boot_rx) = mpsc::unbounded_channel::<SnapshotRequest>();
         let mut states = ready_states(&out_tx).await;
         out_rx.try_recv().expect("initial top");
 
         handle_l2_update(&update(S0 + 5, S0 + 6, &[]), &mut states, &out_tx, &boot_tx).await;
+        assert_stale(out_rx.try_recv().ok(), StaleReason::SequenceGap);
         handle_snapshot(
             snapshot(2000, vec![(dec!(71), dec!(3))]),
             &mut states,
@@ -1479,7 +1631,11 @@ mod resync_tests {
         )
         .await;
 
-        let diff = out_rx.try_recv().expect("diff emitted");
+        let diff = out_rx
+            .try_recv()
+            .ok()
+            .and_then(BookEvent::book)
+            .expect("diff emitted");
         let has = |p, q| diff.asks.iter().any(|l| l.price == p && l.qty == q);
         assert!(has(dec!(71), dec!(3)));
         assert!(has(dec!(72), dec!(0)), "пропавший уровень — qty=0");
@@ -1491,7 +1647,7 @@ mod resync_tests {
     /// связи дельты не придут, все готовые книги идут в ресинк сразу.
     #[tokio::test]
     async fn regression_reconnect_resyncs_ready_books() {
-        let (out_tx, _out_rx) = mpsc::channel::<OrderBook>(16);
+        let (out_tx, _out_rx) = mpsc::channel::<BookEvent>(16);
         let (boot_tx, mut boot_rx) = mpsc::unbounded_channel::<SnapshotRequest>();
         let mut states = ready_states(&out_tx).await;
         let key_rejected = AtomicBool::new(false);
@@ -1513,7 +1669,7 @@ mod resync_tests {
     /// соединения, и применяется только его снимок.
     #[tokio::test]
     async fn regression_snapshot_from_previous_connection_is_dropped() {
-        let (out_tx, mut out_rx) = mpsc::channel::<OrderBook>(16);
+        let (out_tx, mut out_rx) = mpsc::channel::<BookEvent>(16);
         let (boot_tx, mut boot_rx) = mpsc::unbounded_channel::<SnapshotRequest>();
         let mut states = ready_states(&out_tx).await;
         out_rx.try_recv().expect("initial top");
@@ -1523,6 +1679,7 @@ mod resync_tests {
         // Разрыв в соединении 0 — снимок запрошен и в полёте.
         handle_l2_update(&update(S0 + 5, S0 + 6, &[]), &mut states, &out_tx, &boot_tx).await;
         assert_eq!(boot_rx.try_recv().ok(), Some(request(Duration::ZERO)));
+        assert_stale(out_rx.try_recv().ok(), StaleReason::SequenceGap);
 
         // Переподключение (соединение 1): книгу перезапрашиваем, хоть снимок и в полёте.
         resync_all(&mut states, &boot_tx, &key_rejected, &mut epoch);
@@ -1644,11 +1801,15 @@ mod resync_tests {
             vec![change(dec!(73), dec!(2), S0 + 1)],
         ));
         let mut states = HashMap::from([(btc(), st)]);
-        let (out_tx, mut out_rx) = mpsc::channel::<OrderBook>(16);
+        let (out_tx, mut out_rx) = mpsc::channel::<BookEvent>(16);
         handle_snapshot(snap, &mut states, &out_tx, 0).await;
         assert!(states[&btc()].book.ready);
         assert_eq!(states[&btc()].book.last_update_id, S0 + 1);
-        let initial = out_rx.try_recv().expect("книга эмитится");
+        let initial = out_rx
+            .try_recv()
+            .ok()
+            .and_then(BookEvent::book)
+            .expect("книга эмитится");
         assert_eq!(initial.asks.len(), 2);
 
         bootstrap_snapshot(
