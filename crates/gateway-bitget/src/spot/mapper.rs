@@ -32,13 +32,24 @@ pub struct BitgetSymbolRaw {
     pub status: String,
     #[serde(rename = "minTradeUSDT")]
     pub min_trade_usdt: String,
+    /// `"yes"` — пара только для V3 API: по WS v2 молчит, REST v2 отвечает
+    /// `40502 Please upgrade to access the V3 API` (16.12.2026: 3099 из 3646
+    /// `online`-пар).
+    #[serde(default, rename = "areaSymbol")]
+    pub area_symbol: Option<String>,
 }
 
 pub fn symbols_to_exchange_info(symbols: Vec<BitgetSymbolRaw>) -> ExchangeInfo {
     let list = symbols
         .into_iter()
         .map(|raw| {
-            let status = bitget_status_to_unified(&raw.status);
+            // Area-пару гейтвей на V2 не обслуживает: торгуемой не считаем,
+            // иначе потребители подписывают тысячи молчащих книг.
+            let status = if raw.area_symbol.as_deref() == Some("yes") {
+                SymbolStatus::Unknown
+            } else {
+                bitget_status_to_unified(&raw.status)
+            };
             let base_precision: u8 = raw.quantity_precision.parse().unwrap_or(0);
             let quote_precision: u8 = raw.price_precision.parse().unwrap_or(0);
             let min_notional = Decimal::from_str(&raw.min_trade_usdt).ok();
@@ -660,6 +671,7 @@ mod tests {
                 quantity_precision: "6".to_string(),
                 status: "online".to_string(),
                 min_trade_usdt: "1".to_string(),
+                area_symbol: None,
             },
             BitgetSymbolRaw {
                 symbol: "ETHUSDT".to_string(),
@@ -669,6 +681,7 @@ mod tests {
                 quantity_precision: "4".to_string(),
                 status: "halt".to_string(),
                 min_trade_usdt: "5".to_string(),
+                area_symbol: None,
             },
         ];
 
@@ -688,5 +701,34 @@ mod tests {
 
         let eth = &info.symbols[1];
         assert_eq!(eth.status, SymbolStatus::Halted);
+    }
+
+    /// Регрессия: `online`-пары с `areaSymbol = "yes"` (только V3 API: WS v2
+    /// молчит, REST v2 — `40502`) считались `Trading`, и коллектор подписывал
+    /// 3579 книг, из которых жили 489. Кадры — `/api/v2/spot/public/symbols`
+    /// 16.12.2026.
+    #[test]
+    fn test_area_symbol_is_not_trading() {
+        let raw: Vec<BitgetSymbolRaw> = serde_json::from_str(
+            r#"[
+                {"symbol":"RCVCOUSDT","baseCoin":"rCVCO","quoteCoin":"USDT","pricePrecision":"2",
+                 "quantityPrecision":"4","status":"online","minTradeUSDT":"10","areaSymbol":"yes"},
+                {"symbol":"TRXUSDT","baseCoin":"TRX","quoteCoin":"USDT","pricePrecision":"5",
+                 "quantityPrecision":"4","status":"online","minTradeUSDT":"1","areaSymbol":"no"},
+                {"symbol":"OLDUSDT","baseCoin":"OLD","quoteCoin":"USDT","pricePrecision":"5",
+                 "quantityPrecision":"4","status":"online","minTradeUSDT":"1"}
+            ]"#,
+        )
+        .unwrap();
+        let info = symbols_to_exchange_info(raw);
+        let status: Vec<SymbolStatus> = info.symbols.iter().map(|s| s.status).collect();
+        assert_eq!(
+            status,
+            vec![
+                SymbolStatus::Unknown,
+                SymbolStatus::Trading,
+                SymbolStatus::Trading
+            ]
+        );
     }
 }
