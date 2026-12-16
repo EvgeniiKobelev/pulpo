@@ -1,5 +1,6 @@
 use crate::futures::mapper::*;
 use crate::futures::rest::BinanceFuturesRest;
+use crate::liquidity::futures_ranks;
 use crate::rate_limit::futures_limiter;
 use futures::{SinkExt, StreamExt};
 use gateway_core::*;
@@ -696,7 +697,8 @@ fn spawn_bootstrap(
             if snap_tx.is_closed() {
                 return;
             }
-            futures_limiter().acquire(DEPTH_WEIGHT, 0).await;
+            let rank = futures_ranks(&rest).await.rank(&symbol);
+            futures_limiter().acquire(DEPTH_WEIGHT, rank).await;
             // Пока стояли в очереди лимитера, шард мог выйти — не тратим вес.
             if snap_tx.is_closed() {
                 return;

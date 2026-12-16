@@ -1,3 +1,4 @@
+use crate::liquidity::spot_ranks;
 use crate::rate_limit::spot_limiter;
 use crate::spot::mapper::*;
 use crate::spot::rest::BinanceRest;
@@ -660,7 +661,8 @@ async fn handle_snapshot(
 }
 
 /// Запуск background task'а для REST snapshot'а одного символа.
-/// Использует глобальный rate limiter, retry на ошибки.
+/// Использует глобальный rate limiter (ликвидные символы — первыми), retry
+/// на ошибки.
 fn spawn_bootstrap(symbol: Symbol, rest: Arc<BinanceRest>, snap_tx: mpsc::Sender<SnapshotMsg>) {
     tokio::spawn(async move {
         let mut backoff = Duration::from_secs(1);
@@ -669,7 +671,8 @@ fn spawn_bootstrap(symbol: Symbol, rest: Arc<BinanceRest>, snap_tx: mpsc::Sender
             if snap_tx.is_closed() {
                 return;
             }
-            spot_limiter().acquire(DEPTH_WEIGHT, 0).await;
+            let rank = spot_ranks(&rest).await.rank(&symbol);
+            spot_limiter().acquire(DEPTH_WEIGHT, rank).await;
             // Пока стояли в очереди лимитера, шард мог выйти — не тратим вес.
             if snap_tx.is_closed() {
                 return;

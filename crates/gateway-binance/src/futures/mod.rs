@@ -1,5 +1,5 @@
 pub mod mapper;
-mod rest;
+pub(crate) mod rest;
 pub mod ws;
 
 use async_trait::async_trait;
