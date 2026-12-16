@@ -596,7 +596,13 @@ async fn handle_ws_event(
         return Ok(());
     }
 
-    if seq <= state.last_seq {
+    // `pseq = 0` в update — биржа сбросила нумерацию: со звеном цепочки
+    // посылка не связана, это разрыв. Новая нумерация начинается заново, и
+    // `seq` обычно ниже книги, поэтому сброс проверяем раньше отсечки старых
+    // дельт — иначе он и все следующие дельты молча отбрасывались бы до
+    // плановой переподписки.
+    let numbering_reset = pseq == 0;
+    if !numbering_reset && seq <= state.last_seq {
         return Ok(());
     }
 
@@ -604,9 +610,8 @@ async fn handle_ws_event(
     // seq книги (`pseq < last_seq < seq`): снапшот переподписки лёг посреди
     // неё — seq на разных серверах Bitget слегка расходятся. Уровни дельты
     // абсолютные, она покрывает `pseq..seq` ⊇ `last_seq..seq` — книга после
-    // неё верна на `seq`, применяем. `pseq = 0` в update со звеном цепочки
-    // не связан (биржа сбросила нумерацию) — это разрыв.
-    if pseq == 0 || pseq > state.last_seq {
+    // неё верна на `seq`, применяем.
+    if numbering_reset || pseq > state.last_seq {
         state.resync_count += 1;
         warn!(
             symbol = %symbol,
@@ -861,15 +866,30 @@ mod gap_tests {
         assert_eq!(h.state().book.asks.get(&dec!(4.77)), Some(&dec!(264)));
     }
 
-    /// `pseq = 0` в update (биржа сбросила нумерацию) со звеном книги не
-    /// связан — разрыв и переподписка, а не перекрытие.
+    /// Регрессия: `pseq = 0` в update — биржа сбросила нумерацию, новый
+    /// `seq` ниже книги. Отсечка старых дельт стояла раньше проверки сброса:
+    /// посылка и все дельты новой нумерации молча отбрасывались, книга
+    /// стояла `ready` без эмитов до плановой переподписки (до 300 с). Сброс —
+    /// разрыв и переподписка при любом `seq`.
     #[tokio::test]
-    async fn update_with_zero_pseq_resubscribes() {
+    async fn regression_update_with_zero_pseq_resubscribes() {
         let mut h = Harness::new();
         h.feed(books("snapshot", S0, 0, &[("4.77", "264")])).await;
         h.emitted();
 
-        h.feed(books("update", S0 + 1, 0, &[("4.77", "300")])).await;
+        h.feed(books("update", 5, 0, &[("4.77", "300")])).await;
+        assert!(h.emitted().is_empty());
+        assert_eq!(h.resubs(), vec![sub_arg("books", INST)]);
+        assert!(!h.state().book.ready);
+
+        // Снапшот переподписки — уже в новой нумерации, цепочка идёт от него.
+        h.feed(books("snapshot", 7, 0, &[("4.77", "310")])).await;
+        assert_eq!(h.emitted().len(), 1);
+        h.feed(books("update", 8, 7, &[("4.77", "320")])).await;
+        assert_eq!(h.emitted().len(), 1, "дельта новой нумерации эмитится");
+
+        // Сброс с `seq` выше книги — тоже разрыв.
+        h.feed(books("update", 9, 0, &[("4.77", "330")])).await;
         assert!(h.emitted().is_empty());
         assert_eq!(h.resubs(), vec![sub_arg("books", INST)]);
         assert!(!h.state().book.ready);
