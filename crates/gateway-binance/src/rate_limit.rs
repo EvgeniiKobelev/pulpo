@@ -8,8 +8,8 @@
 //! * Spot: 50 weight/sec (3000/min — 50% из 6000)
 //! * Futures: 30 weight/sec (1800/min — 75% из 2400)
 //!
-//! Используется в первую очередь для REST snapshot orderbook'а
-//! (limit=1000: Spot — 50 weight за вызов, Futures — 20).
+//! Используется в первую очередь для REST snapshot orderbook'а; вес снимка
+//! зависит от рынка и глубины — [`SnapshotDepth`].
 //!
 //! Ждущие обслуживаются по рангу: меньший ранг — раньше, при равном — в
 //! порядке прихода. Без очереди сотни ждущих бутстрапа просыпались стадом, и
@@ -143,6 +143,53 @@ impl Drop for QueueSlot<'_> {
     }
 }
 
+/// Глубина REST-снимка, с которого гейтвей собирает книгу
+/// `stream_orderbooks_batch`. Вес снимка у Binance растёт с глубиной, а
+/// бутстрап всей вселенной упирается в бюджет веса IP: снимок мельче — книги
+/// готовы раньше. Уровни за краем снимка приходят только diff'ами: стоящая
+/// заявка за краем не появится в книге, пока её не тронут.
+///
+/// По умолчанию [`SnapshotDepth::L1000`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SnapshotDepth {
+    /// `limit=100`.
+    L100,
+    /// `limit=500`.
+    L500,
+    /// `limit=1000`.
+    #[default]
+    L1000,
+}
+
+impl SnapshotDepth {
+    /// Значение `limit` запроса снимка.
+    pub(crate) fn limit(self) -> u16 {
+        match self {
+            Self::L100 => 100,
+            Self::L500 => 500,
+            Self::L1000 => 1000,
+        }
+    }
+
+    /// Вес `GET /api/v3/depth`: limit 1–100 → 5, 101–500 → 25, 501–1000 → 50.
+    pub(crate) fn spot_weight(self) -> u32 {
+        match self {
+            Self::L100 => 5,
+            Self::L500 => 25,
+            Self::L1000 => 50,
+        }
+    }
+
+    /// Вес `GET /fapi/v1/depth`: limit 100 → 5, 500 → 10, 1000 → 20.
+    pub(crate) fn futures_weight(self) -> u32 {
+        match self {
+            Self::L100 => 5,
+            Self::L500 => 10,
+            Self::L1000 => 20,
+        }
+    }
+}
+
 /// Глобальные лимитеры. Создаются при первом обращении.
 /// Spot: 50 weight/sec (50% от 6000/min), ёмкость — два снимка limit=1000.
 /// Futures: 30 weight/sec (75% от 2400/min — Futures cheaper budget,
@@ -240,5 +287,25 @@ mod tests {
             .await
             .expect("брошенная голова очереди заблокировала следующего")
             .expect("ждущий упал");
+    }
+
+    /// Вес снимка — данные протокола (доки Binance, сверено 16.12.2026):
+    /// тест ловит регрессию вроде спотового «20 вместо 50».
+    #[test]
+    fn snapshot_depth_weights_match_binance_docs() {
+        // (глубина, limit, вес spot, вес futures)
+        let table = [
+            (SnapshotDepth::L100, 100, 5, 5),
+            (SnapshotDepth::L500, 500, 25, 10),
+            (SnapshotDepth::L1000, 1000, 50, 20),
+        ];
+        for (depth, limit, spot, futures) in table {
+            assert_eq!(
+                (depth.limit(), depth.spot_weight(), depth.futures_weight()),
+                (limit, spot, futures),
+                "{depth:?}"
+            );
+        }
+        assert_eq!(SnapshotDepth::default(), SnapshotDepth::L1000);
     }
 }

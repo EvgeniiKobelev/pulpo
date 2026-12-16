@@ -2,6 +2,7 @@ use crate::futures::mapper::*;
 use crate::futures::rest::BinanceFuturesRest;
 use crate::liquidity::futures_ranks;
 use crate::rate_limit::futures_limiter;
+use crate::SnapshotDepth;
 use futures::{SinkExt, StreamExt};
 use gateway_core::*;
 use rust_decimal::Decimal;
@@ -25,8 +26,6 @@ const MAX_BUFFER: usize = 16384;
 /// downstream снял зомби, вместо того чтобы показывать их до следующего
 /// успешного re-sync (на горячих символах — минуты).
 const PURGE_AFTER_FAILURES: u32 = 3;
-/// `/fapi/v1/depth?limit=1000` weight.
-const DEPTH_WEIGHT: u32 = 20;
 
 const WS_URL: &str = "wss://fstream.binance.com/ws";
 const COMBINED_WS_URL: &str = "wss://fstream.binance.com/stream";
@@ -328,6 +327,7 @@ pub async fn stream_liquidations(
 pub async fn stream_orderbooks_combined(
     config: &ExchangeConfig,
     symbols: &[Symbol],
+    depth: SnapshotDepth,
 ) -> Result<BoxStream<OrderBook>> {
     let all_streams: Vec<String> = symbols
         .iter()
@@ -350,7 +350,7 @@ pub async fn stream_orderbooks_combined(
         let raw = subscribe_and_stream(COMBINED_WS_URL, chunk.to_vec()).await?;
         let shard_tx = out_tx.clone();
         let shard_rest = rest.clone();
-        tokio::spawn(maintain_shard(raw, shard_tx, shard_rest));
+        tokio::spawn(maintain_shard(raw, shard_tx, shard_rest, depth));
     }
 
     Ok(Box::pin(ReceiverStream::new(out_rx)))
@@ -407,6 +407,7 @@ async fn maintain_shard(
     mut raw: BoxStream<serde_json::Value>,
     out_tx: mpsc::Sender<OrderBook>,
     rest: Arc<BinanceFuturesRest>,
+    depth: SnapshotDepth,
 ) {
     let mut states: HashMap<Symbol, SymbolState> = HashMap::new();
     let (snap_tx, mut snap_rx) = mpsc::channel::<SnapshotMsg>(256);
@@ -426,7 +427,7 @@ async fn maintain_shard(
                     debug!("Binance Futures maintain shard: ws stream ended");
                     return;
                 };
-                if let Err(e) = handle_ws_event(&json, &mut states, &out_tx, &rest, &snap_tx).await {
+                if let Err(e) = handle_ws_event(&json, &mut states, &out_tx, &rest, &snap_tx, depth).await {
                     debug!(error = %e, "binance futures ws event ignored");
                 }
             }
@@ -443,6 +444,7 @@ async fn handle_ws_event(
     out_tx: &mpsc::Sender<OrderBook>,
     rest: &Arc<BinanceFuturesRest>,
     snap_tx: &mpsc::Sender<SnapshotMsg>,
+    depth: SnapshotDepth,
 ) -> std::result::Result<(), &'static str> {
     let depth_json = json.get("data").unwrap_or(json);
     let raw: BinanceFuturesWsDepthRaw = serde_json::from_value(depth_json.clone())
@@ -469,7 +471,7 @@ async fn handle_ws_event(
         }
         if !state.bootstrap_in_flight {
             state.bootstrap_in_flight = true;
-            spawn_bootstrap(symbol, rest.clone(), snap_tx.clone());
+            spawn_bootstrap(symbol, rest.clone(), snap_tx.clone(), depth);
         }
         return Ok(());
     }
@@ -517,7 +519,7 @@ async fn handle_ws_event(
         });
         if !state.bootstrap_in_flight {
             state.bootstrap_in_flight = true;
-            spawn_bootstrap(symbol, rest.clone(), snap_tx.clone());
+            spawn_bootstrap(symbol, rest.clone(), snap_tx.clone(), depth);
         }
         return Ok(());
     }
@@ -689,6 +691,7 @@ fn spawn_bootstrap(
     symbol: Symbol,
     rest: Arc<BinanceFuturesRest>,
     snap_tx: mpsc::Sender<SnapshotMsg>,
+    depth: SnapshotDepth,
 ) {
     tokio::spawn(async move {
         let mut backoff = Duration::from_secs(1);
@@ -698,12 +701,12 @@ fn spawn_bootstrap(
                 return;
             }
             let rank = futures_ranks(&rest).await.rank(&symbol);
-            futures_limiter().acquire(DEPTH_WEIGHT, rank).await;
+            futures_limiter().acquire(depth.futures_weight(), rank).await;
             // Пока стояли в очереди лимитера, шард мог выйти — не тратим вес.
             if snap_tx.is_closed() {
                 return;
             }
-            match rest.orderbook(&symbol, 1000).await {
+            match rest.orderbook(&symbol, depth.limit()).await {
                 Ok(ob) => {
                     let bids: Vec<(Decimal, Decimal)> =
                         ob.bids.iter().map(|l| (l.price, l.qty)).collect();
@@ -1092,6 +1095,7 @@ mod first_event_tests {
             &out_tx,
             &rest,
             &snap_tx,
+            SnapshotDepth::default(),
         )
         .await
         .unwrap();
@@ -1110,6 +1114,7 @@ mod first_event_tests {
             &out_tx,
             &rest,
             &snap_tx,
+            SnapshotDepth::default(),
         )
         .await
         .unwrap();
@@ -1128,6 +1133,7 @@ mod first_event_tests {
             &out_tx,
             &rest,
             &snap_tx,
+            SnapshotDepth::default(),
         )
         .await
         .unwrap();
@@ -1145,6 +1151,7 @@ mod first_event_tests {
             &out_tx,
             &rest,
             &snap_tx,
+            SnapshotDepth::default(),
         )
         .await
         .unwrap();
@@ -1155,6 +1162,7 @@ mod first_event_tests {
             &out_tx,
             &rest,
             &snap_tx,
+            SnapshotDepth::default(),
         )
         .await
         .unwrap();

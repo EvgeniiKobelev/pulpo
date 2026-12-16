@@ -2,6 +2,7 @@ use crate::liquidity::spot_ranks;
 use crate::rate_limit::spot_limiter;
 use crate::spot::mapper::*;
 use crate::spot::rest::BinanceRest;
+use crate::SnapshotDepth;
 use futures::{SinkExt, StreamExt};
 use gateway_core::LocalOrderBook;
 use gateway_core::*;
@@ -33,9 +34,6 @@ const MAX_BUFFER: usize = 16384;
 /// протухшей и эмитим purge (qty=0 по ранее отданным уровням), чтобы
 /// downstream снял зомби, вместо показа их до следующего успешного re-sync.
 const PURGE_AFTER_FAILURES: u32 = 3;
-
-/// REST endpoint weight за вызов `/api/v3/depth?limit=1000` (limit 501–1000).
-const DEPTH_WEIGHT: u32 = 50;
 
 const WS_URL: &str = "wss://stream.binance.com:9443/ws";
 
@@ -281,7 +279,8 @@ pub async fn stream_candles(
 /// Поддерживает локальный стакан per-symbol по стандартной схеме Binance:
 /// 1. Подписывается на `@depth@100ms` (diff-стрим).
 /// 2. На первый diff каждого символа — отправляет background REST GET
-///    `/api/v3/depth?limit=1000` через глобальный rate limiter.
+///    `/api/v3/depth?limit=<depth>` через глобальный rate limiter, ликвидные
+///    символы — первыми.
 /// 3. Буферизует входящие diff'ы до получения snapshot'а.
 /// 4. Валидирует sequence (Spot: `U <= lastUpdateId+1 <= u`).
 /// 5. После initial sync отдаёт полный snapshot top-1000 как `OrderBook`.
@@ -296,6 +295,7 @@ pub async fn stream_candles(
 pub async fn stream_orderbooks_combined(
     config: &ExchangeConfig,
     symbols: &[Symbol],
+    depth: SnapshotDepth,
 ) -> Result<BoxStream<OrderBook>> {
     let all_streams: Vec<String> = symbols
         .iter()
@@ -318,7 +318,7 @@ pub async fn stream_orderbooks_combined(
         let raw = subscribe_and_stream(WS_URL, chunk.to_vec()).await?;
         let shard_tx = out_tx.clone();
         let shard_rest = rest.clone();
-        tokio::spawn(maintain_shard(raw, shard_tx, shard_rest));
+        tokio::spawn(maintain_shard(raw, shard_tx, shard_rest, depth));
     }
 
     Ok(Box::pin(ReceiverStream::new(out_rx)))
@@ -377,6 +377,7 @@ async fn maintain_shard(
     mut raw: BoxStream<serde_json::Value>,
     out_tx: mpsc::Sender<OrderBook>,
     rest: Arc<BinanceRest>,
+    depth: SnapshotDepth,
 ) {
     let mut states: HashMap<Symbol, SymbolState> = HashMap::new();
     let (snap_tx, mut snap_rx) = mpsc::channel::<SnapshotMsg>(256);
@@ -398,7 +399,7 @@ async fn maintain_shard(
                     debug!("Binance Spot maintain shard: ws stream ended");
                     return;
                 };
-                if let Err(e) = handle_ws_event(&json, &mut states, &out_tx, &rest, &snap_tx).await {
+                if let Err(e) = handle_ws_event(&json, &mut states, &out_tx, &rest, &snap_tx, depth).await {
                     debug!(error = %e, "binance spot ws event ignored");
                 }
             }
@@ -417,6 +418,7 @@ async fn handle_ws_event(
     out_tx: &mpsc::Sender<OrderBook>,
     rest: &Arc<BinanceRest>,
     snap_tx: &mpsc::Sender<SnapshotMsg>,
+    depth: SnapshotDepth,
 ) -> std::result::Result<(), &'static str> {
     // Combined-stream обёртка: { "stream": "...", "data": {...} }.
     let depth_json = json.get("data").unwrap_or(json);
@@ -445,7 +447,7 @@ async fn handle_ws_event(
         // Если bootstrap не запущен — запускаем.
         if !state.bootstrap_in_flight {
             state.bootstrap_in_flight = true;
-            spawn_bootstrap(symbol, rest.clone(), snap_tx.clone());
+            spawn_bootstrap(symbol, rest.clone(), snap_tx.clone(), depth);
         }
         return Ok(());
     }
@@ -484,7 +486,7 @@ async fn handle_ws_event(
         });
         if !state.bootstrap_in_flight {
             state.bootstrap_in_flight = true;
-            spawn_bootstrap(symbol, rest.clone(), snap_tx.clone());
+            spawn_bootstrap(symbol, rest.clone(), snap_tx.clone(), depth);
         }
         return Ok(());
     }
@@ -663,7 +665,12 @@ async fn handle_snapshot(
 /// Запуск background task'а для REST snapshot'а одного символа.
 /// Использует глобальный rate limiter (ликвидные символы — первыми), retry
 /// на ошибки.
-fn spawn_bootstrap(symbol: Symbol, rest: Arc<BinanceRest>, snap_tx: mpsc::Sender<SnapshotMsg>) {
+fn spawn_bootstrap(
+    symbol: Symbol,
+    rest: Arc<BinanceRest>,
+    snap_tx: mpsc::Sender<SnapshotMsg>,
+    depth: SnapshotDepth,
+) {
     tokio::spawn(async move {
         let mut backoff = Duration::from_secs(1);
         loop {
@@ -672,12 +679,12 @@ fn spawn_bootstrap(symbol: Symbol, rest: Arc<BinanceRest>, snap_tx: mpsc::Sender
                 return;
             }
             let rank = spot_ranks(&rest).await.rank(&symbol);
-            spot_limiter().acquire(DEPTH_WEIGHT, rank).await;
+            spot_limiter().acquire(depth.spot_weight(), rank).await;
             // Пока стояли в очереди лимитера, шард мог выйти — не тратим вес.
             if snap_tx.is_closed() {
                 return;
             }
-            match rest.orderbook(&symbol, 1000).await {
+            match rest.orderbook(&symbol, depth.limit()).await {
                 Ok(ob) => {
                     let bids: Vec<(Decimal, Decimal)> =
                         ob.bids.iter().map(|l| (l.price, l.qty)).collect();
