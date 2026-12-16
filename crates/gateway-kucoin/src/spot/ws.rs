@@ -185,6 +185,12 @@ async fn run_ws_loop(
                     match msg {
                         Some(Ok(Message::Text(text))) => {
                             if let Ok(ws_msg) = serde_json::from_str::<KucoinWsMessage>(&text) {
+                                // Отказ подписки (`topic … is invalid`) — весь
+                                // топик без данных: без лога это не видно.
+                                if ws_msg.msg_type == "error" {
+                                    warn!("KuCoin WS request rejected: {}", text);
+                                    continue;
+                                }
                                 // Skip pong и ack. `welcome` приходит на каждое
                                 // (пере)подключение: шард стакана по нему
                                 // пересинхронизирует книги, у остальных
@@ -319,6 +325,27 @@ pub async fn stream_candles(
 // Batch (multi-symbol) streams
 // ---------------------------------------------------------------------------
 
+/// Топики `{prefix}:{пары}` по `SYMBOLS_PER_TOPIC` пар. Топик с невалидным
+/// символом KuCoin отвергает целиком (`topic … is invalid`; вживую
+/// 16.12.2026 одна `币安人生-USDT` глушила соседние пары топика), поэтому
+/// пары с не-ASCII именем в топики не идут — один `warn!` на вызов.
+fn batch_topics(prefix: &str, symbols: &[Symbol]) -> Vec<String> {
+    let (pairs, skipped): (Vec<String>, Vec<String>) = symbols
+        .iter()
+        .map(unified_to_kucoin)
+        .partition(|pair| pair.is_ascii());
+    if !skipped.is_empty() {
+        warn!(
+            ?skipped,
+            "KuCoin: pairs with non-ASCII names not subscribed — KuCoin rejects the whole topic"
+        );
+    }
+    pairs
+        .chunks(SYMBOLS_PER_TOPIC)
+        .map(|chunk| format!("{prefix}:{}", chunk.join(",")))
+        .collect()
+}
+
 /// Стрим консистентного стакана (до 1000 уровней на сторону) для множества
 /// символов через `/market/level2` (дельты по всей глубине) на одном
 /// WS-соединении, по образцу Binance spot:
@@ -343,11 +370,7 @@ pub async fn stream_orderbooks_batch(
         return Ok(Box::pin(futures::stream::empty()));
     }
 
-    let pairs: Vec<String> = symbols.iter().map(unified_to_kucoin).collect();
-    let topics: Vec<String> = pairs
-        .chunks(SYMBOLS_PER_TOPIC)
-        .map(|chunk| format!("/market/level2:{}", chunk.join(",")))
-        .collect();
+    let topics = batch_topics("/market/level2", symbols);
     let rest = Arc::new(KucoinRest::new(config));
     if rest.has_credentials() {
         info!(
@@ -378,11 +401,7 @@ pub async fn stream_trades_batch(
         return Ok(Box::pin(futures::stream::empty()));
     }
 
-    let pairs: Vec<String> = symbols.iter().map(unified_to_kucoin).collect();
-    let topics: Vec<String> = pairs
-        .chunks(100)
-        .map(|chunk| format!("/market/match:{}", chunk.join(",")))
-        .collect();
+    let topics = batch_topics("/market/match", symbols);
     let mut rx = subscribe_and_stream(config, topics);
 
     let (tx_out, rx_out) = mpsc::channel::<Trade>(256);
@@ -1690,6 +1709,28 @@ mod resync_tests {
             "повтор полным стаканом, без публичного"
         );
         assert!(!key_rejected.load(Ordering::Relaxed));
+    }
+
+    /// Регрессия: пара с не-ASCII именем (`币安人生-USDT` из `baseCurrency`
+    /// v1) делала топик невалидным, и молчали все пары топика. Такая пара в
+    /// топик не идёт, остальные подписываются; топики режутся по 100.
+    #[test]
+    fn regression_non_ascii_pair_does_not_silence_topic() {
+        let mut symbols = vec![
+            btc(),
+            Symbol::new("币安人生", "USDT"),
+            Symbol::new("ETH", "USDT"),
+        ];
+        assert_eq!(
+            batch_topics("/market/level2", &symbols),
+            vec!["/market/level2:BTC-USDT,ETH-USDT".to_string()]
+        );
+
+        symbols.extend((0..99).map(|i| Symbol::new(&format!("T{i}"), "USDT")));
+        let topics = batch_topics("/market/match", &symbols);
+        assert_eq!(topics.len(), 2, "101 ASCII-пара — два топика");
+        assert!(topics.iter().all(|t| t.is_ascii()));
+        assert_eq!(topics[1], "/market/match:T98-USDT");
     }
 
     /// Переполненный буфер выбрасывает старейшие сообщения, а не новые:

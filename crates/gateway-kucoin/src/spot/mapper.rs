@@ -72,8 +72,17 @@ pub fn symbols_to_exchange_info(symbols: Vec<KucoinSymbolRaw>) -> ExchangeInfo {
                 .as_deref()
                 .and_then(|s| Decimal::from_str(s).ok());
 
+            // Пара — из `symbol`, а не из `baseCurrency`/`quoteCurrency`: в
+            // v1 у части пар база — отображаемое имя (`币安人生` при
+            // `BNRENSHENG-USDT`, `USDe` при `USDE-USDT`), и топик WS с ним
+            // KuCoin отвергает целиком или молчит (вживую 16.12.2026).
+            let symbol = match raw.symbol.split_once('-') {
+                Some((base, quote)) => Symbol::new(base, quote),
+                None => Symbol::new(&raw.base_currency, &raw.quote_currency),
+            };
+
             SymbolInfo {
-                symbol: Symbol::new(&raw.base_currency, &raw.quote_currency),
+                symbol,
                 raw_symbol: raw.symbol,
                 status,
                 base_precision,
@@ -776,6 +785,32 @@ mod tests {
         let levels = parse_levels(&raw);
         assert_eq!(levels.len(), 1);
         assert_eq!(levels[0].price, dec!(50.00));
+    }
+
+    /// Регрессия: символ строился из `baseCurrency`, а в v1 у трёх пар она
+    /// иероглифами (`币安人生`, `牛来`, `龙虾`): топик
+    /// `/market/level2:…,币安人生-USDT,…` KuCoin отвергает целиком, и в
+    /// коллекторе молчал батч из 200 книг. `USDe` при `USDE-USDT` — топик
+    /// принят, но пара молчит. Строки — `GET /api/v1/symbols` 16.12.2026.
+    #[test]
+    fn test_symbol_from_raw_symbol_not_display_base() {
+        let raw: Vec<KucoinSymbolRaw> = serde_json::from_str(
+            r#"[
+                {"symbol":"BNRENSHENG-USDT","name":"币安人生-USDT","baseCurrency":"币安人生","quoteCurrency":"USDT","baseMinSize":"1","quoteMinSize":"0.1","baseIncrement":"0.1","quoteIncrement":"0.00001","priceIncrement":"0.00001","enableTrading":true},
+                {"symbol":"USDE-USDT","name":"USDE-USDT","baseCurrency":"USDe","quoteCurrency":"USDT","baseMinSize":"0.1","quoteMinSize":"0.1","baseIncrement":"0.01","quoteIncrement":"0.0001","priceIncrement":"0.0001","enableTrading":true}
+            ]"#,
+        )
+        .unwrap();
+        let info = symbols_to_exchange_info(raw);
+        assert_eq!(info.symbols[0].symbol, Symbol::new("BNRENSHENG", "USDT"));
+        assert_eq!(info.symbols[1].symbol, Symbol::new("USDE", "USDT"));
+        for s in &info.symbols {
+            assert_eq!(
+                unified_to_kucoin(&s.symbol),
+                s.raw_symbol,
+                "топик — по имени биржи"
+            );
+        }
     }
 
     #[test]
