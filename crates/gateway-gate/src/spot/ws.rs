@@ -776,7 +776,13 @@ async fn maintain_obu(
                             debug!(error = %e, "gate spot obu event ignored");
                         }
                     }
-                    WsFrame::Disconnected => send_disconnected(&states, &out_tx).await,
+                    WsFrame::Disconnected => {
+                        // Соединение оборвалось: книги с этого момента могут расходиться с биржей.
+                        // Состояние не трогаем — подписка после реконнекта пришлёт полные снимки, и
+                        // книги сбросятся на них.
+                        let symbols = states.keys().cloned().collect();
+                        send_stale(&out_tx, EXCHANGE, symbols, StaleReason::Disconnected).await;
+                    }
                 }
             }
 
@@ -785,25 +791,6 @@ async fn maintain_obu(
             }
         }
     }
-}
-
-/// Соединение оборвалось: книги с этого момента могут расходиться с биржей.
-/// Состояние не трогаем — подписка после реконнекта пришлёт полные снимки, и
-/// книги сбросятся на них.
-async fn send_disconnected(
-    states: &HashMap<Symbol, SymbolState>,
-    out_tx: &mpsc::Sender<BookEvent>,
-) {
-    if states.is_empty() {
-        return;
-    }
-    let _ = out_tx
-        .send(BookEvent::Stale {
-            exchange: EXCHANGE,
-            symbols: states.keys().cloned().collect(),
-            reason: StaleReason::Disconnected,
-        })
-        .await;
 }
 
 async fn handle_ws_event(
@@ -892,13 +879,7 @@ async fn handle_ws_event(
         state.book.ready = false;
         request_resub(state, &raw.s, resub_tx, now);
         // До снимка шард по символу молчит — книга потребителя не сшита.
-        let _ = out_tx
-            .send(BookEvent::Stale {
-                exchange: EXCHANGE,
-                symbols: vec![symbol],
-                reason: StaleReason::SequenceGap,
-            })
-            .await;
+        send_stale(out_tx, EXCHANGE, vec![symbol], StaleReason::SequenceGap).await;
         return Ok(());
     }
 

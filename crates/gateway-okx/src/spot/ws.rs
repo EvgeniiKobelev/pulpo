@@ -433,7 +433,13 @@ async fn maintain_shard(
                             debug!(error = %e, "okx spot ws event ignored");
                         }
                     }
-                    WsFrame::Disconnected => send_disconnected(&states, &out_tx).await,
+                    WsFrame::Disconnected => {
+                        // Соединение шарда оборвалось: его книги с этого момента могут расходиться
+                        // с биржей. Состояние не трогаем — переподписка пришлёт `action=snapshot`,
+                        // и книга сбросится на него.
+                        let symbols = states.keys().cloned().collect();
+                        send_stale(&out_tx, EXCHANGE, symbols, StaleReason::Disconnected).await;
+                    }
                 }
             }
 
@@ -442,25 +448,6 @@ async fn maintain_shard(
             }
         }
     }
-}
-
-/// Соединение шарда оборвалось: его книги с этого момента могут расходиться
-/// с биржей. Состояние не трогаем — переподписка пришлёт `action=snapshot`,
-/// и книга сбросится на него.
-async fn send_disconnected(
-    states: &HashMap<Symbol, SymbolState>,
-    out_tx: &mpsc::Sender<BookEvent>,
-) {
-    if states.is_empty() {
-        return;
-    }
-    let _ = out_tx
-        .send(BookEvent::Stale {
-            exchange: EXCHANGE,
-            symbols: states.keys().cloned().collect(),
-            reason: StaleReason::Disconnected,
-        })
-        .await;
 }
 
 async fn handle_ws_event(
@@ -593,13 +580,13 @@ async fn handle_ws_event(
             event_time,
         });
         // До ресинка шард по символу молчит — книга потребителя не сшита.
-        let _ = out_tx
-            .send(BookEvent::Stale {
-                exchange: EXCHANGE,
-                symbols: vec![symbol.clone()],
-                reason: StaleReason::SequenceGap,
-            })
-            .await;
+        send_stale(
+            out_tx,
+            EXCHANGE,
+            vec![symbol.clone()],
+            StaleReason::SequenceGap,
+        )
+        .await;
         if !state.bootstrap_in_flight {
             state.bootstrap_in_flight = true;
             spawn_bootstrap(symbol, rest.clone(), snap_tx.clone());

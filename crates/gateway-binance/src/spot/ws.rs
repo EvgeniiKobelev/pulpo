@@ -424,7 +424,19 @@ async fn maintain_shard(
                             debug!(error = %e, "binance spot ws event ignored");
                         }
                     }
-                    WsFrame::Disconnected => send_disconnected(&states, &out_tx).await,
+                    WsFrame::Disconnected => {
+                        // Соединение шарда оборвалось: книги, которые он уже вёл, с этого момента
+                        // могут расходиться с биржей. Состояние не трогаем — после реконнекта книга
+                        // сшивается цепочкой `U`/`u` или ресинком по разрыву.
+                        let symbols = states.keys().cloned().collect();
+                        send_stale(
+                            &out_tx,
+                            ExchangeId::BinanceSpot,
+                            symbols,
+                            StaleReason::Disconnected,
+                        )
+                        .await;
+                    }
                 }
             }
 
@@ -434,25 +446,6 @@ async fn maintain_shard(
             }
         }
     }
-}
-
-/// Соединение шарда оборвалось: книги, которые он уже вёл, с этого момента
-/// могут расходиться с биржей. Состояние не трогаем — после реконнекта книга
-/// сшивается цепочкой `U`/`u` или ресинком по разрыву.
-async fn send_disconnected(
-    states: &HashMap<Symbol, SymbolState>,
-    out_tx: &mpsc::Sender<BookEvent>,
-) {
-    if states.is_empty() {
-        return;
-    }
-    let _ = out_tx
-        .send(BookEvent::Stale {
-            exchange: ExchangeId::BinanceSpot,
-            symbols: states.keys().cloned().collect(),
-            reason: StaleReason::Disconnected,
-        })
-        .await;
 }
 
 async fn handle_ws_event(
@@ -528,13 +521,13 @@ async fn handle_ws_event(
             event_time: raw.event_time,
         });
         // До ресинка шард по символу молчит — книга потребителя не сшита.
-        let _ = out_tx
-            .send(BookEvent::Stale {
-                exchange: ExchangeId::BinanceSpot,
-                symbols: vec![symbol.clone()],
-                reason: StaleReason::SequenceGap,
-            })
-            .await;
+        send_stale(
+            out_tx,
+            ExchangeId::BinanceSpot,
+            vec![symbol.clone()],
+            StaleReason::SequenceGap,
+        )
+        .await;
         if !state.bootstrap_in_flight {
             state.bootstrap_in_flight = true;
             spawn_bootstrap(symbol, rest.clone(), snap_tx.clone(), depth);
@@ -922,21 +915,6 @@ mod resync_tests {
         assert!(!states[&sol()].book.ready);
         assert_stale(out_rx.try_recv().ok(), StaleReason::SequenceGap);
         assert!(out_rx.try_recv().is_err(), "книга эмитнута до ресинка");
-    }
-
-    #[tokio::test]
-    async fn disconnect_marks_all_shard_books_stale() {
-        let mut states = HashMap::from([(sol(), SymbolState::new())]);
-        let (out_tx, mut out_rx) = mpsc::channel::<BookEvent>(16);
-        handle_snapshot(snapshot(), &mut states, &out_tx).await;
-        assert!(matches!(out_rx.try_recv(), Ok(BookEvent::Book(_))));
-        send_disconnected(&states, &out_tx).await;
-        assert_stale(out_rx.try_recv().ok(), StaleReason::Disconnected);
-        // Книгу не сбрасываем: после реконнекта она сшивается цепочкой.
-        assert!(states[&sol()].book.ready);
-        // Шард без книг отметку не шлёт.
-        send_disconnected(&HashMap::new(), &out_tx).await;
-        assert!(out_rx.try_recv().is_err());
     }
 
     /// Регрессия: после purge (три несшитых снимка подряд) потребитель снял

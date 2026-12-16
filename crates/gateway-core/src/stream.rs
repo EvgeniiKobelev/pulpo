@@ -68,6 +68,28 @@ pub fn books_only(events: BoxStream<BookEvent>) -> BoxStream<OrderBook> {
     Box::pin(events.filter_map(|event| async move { event.book() }))
 }
 
+/// Объявить книги `symbols` несшитыми — [`BookEvent::Stale`] в стрим книг;
+/// пустой список — без отметки. Политика одна для всех гейтвеев: обрыв
+/// соединения — все книги, которые шард уже вёл, разрыв последовательности —
+/// книга символа.
+pub async fn send_stale(
+    out: &tokio::sync::mpsc::Sender<BookEvent>,
+    exchange: ExchangeId,
+    symbols: Vec<Symbol>,
+    reason: StaleReason,
+) {
+    if symbols.is_empty() {
+        return;
+    }
+    let _ = out
+        .send(BookEvent::Stale {
+            exchange,
+            symbols,
+            reason,
+        })
+        .await;
+}
+
 /// Сколько WS-соединение может молчать, прежде чем его сочтут мёртвым.
 ///
 /// Полуоткрытый TCP (сеть пропала без FIN/RST) не даёт ни ошибки чтения,
@@ -245,5 +267,40 @@ mod tests {
             vec![Some(6), Some(7)],
             "Stale прошёл в стрим книг или Purge выпал"
         );
+    }
+
+    #[tokio::test]
+    async fn send_stale_marks_only_non_empty_symbol_lists() {
+        let (out_tx, mut out_rx) = mpsc::channel::<BookEvent>(4);
+        send_stale(
+            &out_tx,
+            ExchangeId::BinanceSpot,
+            vec![],
+            StaleReason::Disconnected,
+        )
+        .await;
+        assert!(out_rx.try_recv().is_err(), "шард без книг отмечен");
+
+        let symbol = Symbol::new("BTC", "USDT");
+        send_stale(
+            &out_tx,
+            ExchangeId::BinanceSpot,
+            vec![symbol.clone()],
+            StaleReason::SequenceGap,
+        )
+        .await;
+        match out_rx.try_recv() {
+            Ok(BookEvent::Stale {
+                exchange,
+                symbols,
+                reason,
+            }) => {
+                assert_eq!(exchange, ExchangeId::BinanceSpot);
+                assert_eq!(symbols, vec![symbol]);
+                assert_eq!(reason, StaleReason::SequenceGap);
+            }
+            other => panic!("ждали Stale, пришло {other:?}"),
+        }
+        assert!(out_rx.try_recv().is_err(), "одна отметка на вызов");
     }
 }

@@ -629,7 +629,11 @@ async fn maintain_l2(
                 let msg = match frame {
                     WsFrame::Data(msg) => msg,
                     WsFrame::Disconnected => {
-                        send_disconnected(&states, &out_tx).await;
+                        // Соединение оборвалось: книги с этого момента могут расходиться с биржей.
+                        // Состояние не трогаем — `welcome` нового соединения отправит их в
+                        // REST-ресинк (`resync_all`).
+                        let symbols = states.keys().cloned().collect();
+                        send_stale(&out_tx, EXCHANGE, symbols, StaleReason::Disconnected).await;
                         continue;
                     }
                 };
@@ -647,25 +651,6 @@ async fn maintain_l2(
             }
         }
     }
-}
-
-/// Соединение оборвалось: книги с этого момента могут расходиться с биржей.
-/// Состояние не трогаем — `welcome` нового соединения отправит их в
-/// REST-ресинк (`resync_all`).
-async fn send_disconnected(
-    states: &HashMap<Symbol, SymbolState>,
-    out_tx: &mpsc::Sender<BookEvent>,
-) {
-    if states.is_empty() {
-        return;
-    }
-    let _ = out_tx
-        .send(BookEvent::Stale {
-            exchange: EXCHANGE,
-            symbols: states.keys().cloned().collect(),
-            reason: StaleReason::Disconnected,
-        })
-        .await;
 }
 
 fn buffer_diff(state: &mut SymbolState, diff: L2Diff) {
@@ -762,13 +747,7 @@ async fn handle_l2_update(
             state.buffer.push_back(diff);
             request_snapshot(state, &symbol, Duration::ZERO, boot_tx);
             // До ресинка шард по символу молчит — книга потребителя не сшита.
-            let _ = out_tx
-                .send(BookEvent::Stale {
-                    exchange: EXCHANGE,
-                    symbols: vec![symbol],
-                    reason: StaleReason::SequenceGap,
-                })
-                .await;
+            send_stale(out_tx, EXCHANGE, vec![symbol], StaleReason::SequenceGap).await;
         }
         L2Apply::Applied { bids, asks } => {
             if bids.is_empty() && asks.is_empty() {
