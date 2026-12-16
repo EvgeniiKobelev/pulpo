@@ -319,7 +319,8 @@ pub async fn stream_candles(
 ///
 /// 1. После subscribe топик шлёт `action="snapshot"` (до 1000 уровней,
 ///    книга держит 500) → reset.
-/// 2. Дальнейшие `action="update"` валидируются: `pseq == local.last_seq`.
+/// 2. Дальнейшие `action="update"` валидируются: `pseq == local.last_seq`
+///    (или `0 < pseq < local.last_seq < seq` — дельта перекрывает снапшот).
 /// 3. На gap → переподписка этого символа на том же соединении: Bitget
 ///    отвечает WS-снапшотом с seq; дельты до него не копим.
 /// 4. На initial sync эмитим top-500.
@@ -599,8 +600,13 @@ async fn handle_ws_event(
         return Ok(());
     }
 
-    // Bitget: для update pseq должен быть равен последнему seq.
-    if pseq != state.last_seq {
+    // Bitget: для update pseq равен последнему seq. Дельта может и перекрыть
+    // seq книги (`pseq < last_seq < seq`): снапшот переподписки лёг посреди
+    // неё — seq на разных серверах Bitget слегка расходятся. Уровни дельты
+    // абсолютные, она покрывает `pseq..seq` ⊇ `last_seq..seq` — книга после
+    // неё верна на `seq`, применяем. `pseq = 0` в update со звеном цепочки
+    // не связан (биржа сбросила нумерацию) — это разрыв.
+    if pseq == 0 || pseq > state.last_seq {
         state.resync_count += 1;
         warn!(
             symbol = %symbol,
@@ -613,6 +619,15 @@ async fn handle_ws_event(
         state.book.ready = false;
         request_resub(state, inst_id, resub_tx, now);
         return Ok(());
+    }
+    if pseq < state.last_seq {
+        info!(
+            symbol = %symbol,
+            local_seq = state.last_seq,
+            event_pseq = pseq,
+            event_seq = seq,
+            "Bitget Spot: delta overlaps local book seq, applied"
+        );
     }
 
     state
@@ -799,5 +814,64 @@ mod gap_tests {
         h.feed(books("update", S0 + 1, S0, &[("4.78", "10")])).await;
         assert!(h.emitted().is_empty());
         assert_eq!(h.resubs(), vec![sub_arg("books", INST)]);
+    }
+
+    /// Регрессия: дельта, перекрывающая seq книги (`pseq < local_seq <
+    /// seq`: снапшот плановой переподписки лёг посреди неё), считалась
+    /// разрывом — лишняя переподписка, книга не готова до 10 с. Лог
+    /// коллектора 16.12.2026 17:24–18:14: 4 WARN `sequence gap` (CUDIS,
+    /// UMXM ×2, RT1), у всех `event_pseq < local_seq < event_seq`.
+    #[tokio::test]
+    async fn regression_overlapping_delta_is_applied() {
+        let mut h = Harness::new();
+        h.feed(books("snapshot", S0, 0, &[("4.77", "264")])).await;
+        h.emitted();
+
+        h.feed(books("update", S0 + 3, S0 - 2, &[("4.77", "300")]))
+            .await;
+        let live = h.emitted();
+        assert_eq!(live.len(), 1, "перекрывающая дельта эмитится");
+        assert_eq!(live[0].sequence, Some(S0 + 3));
+        assert!(h.resubs().is_empty(), "без переподписки");
+        assert!(h.state().book.ready);
+        assert_eq!(h.state().last_seq, S0 + 3);
+        assert_eq!(h.state().book.asks.get(&dec!(4.77)), Some(&dec!(300)));
+
+        h.feed(books("update", S0 + 4, S0 + 3, &[("4.78", "5")]))
+            .await;
+        assert_eq!(h.emitted().len(), 1, "цепочка идёт от seq дельты");
+        assert!(h.resubs().is_empty());
+    }
+
+    /// Дельта не новее книги (`seq ≤ local_seq`) пропускается: ни эмита,
+    /// ни переподписки, книга не меняется.
+    #[tokio::test]
+    async fn delta_not_newer_than_book_is_skipped() {
+        let mut h = Harness::new();
+        h.feed(books("snapshot", S0, 0, &[("4.77", "264")])).await;
+        h.emitted();
+
+        h.feed(books("update", S0, S0 - 3, &[("4.77", "1")])).await;
+        h.feed(books("update", S0 - 1, S0 - 4, &[("4.77", "2")]))
+            .await;
+        assert!(h.emitted().is_empty());
+        assert!(h.resubs().is_empty());
+        assert!(h.state().book.ready);
+        assert_eq!(h.state().last_seq, S0);
+        assert_eq!(h.state().book.asks.get(&dec!(4.77)), Some(&dec!(264)));
+    }
+
+    /// `pseq = 0` в update (биржа сбросила нумерацию) со звеном книги не
+    /// связан — разрыв и переподписка, а не перекрытие.
+    #[tokio::test]
+    async fn update_with_zero_pseq_resubscribes() {
+        let mut h = Harness::new();
+        h.feed(books("snapshot", S0, 0, &[("4.77", "264")])).await;
+        h.emitted();
+
+        h.feed(books("update", S0 + 1, 0, &[("4.77", "300")])).await;
+        assert!(h.emitted().is_empty());
+        assert_eq!(h.resubs(), vec![sub_arg("books", INST)]);
+        assert!(!h.state().book.ready);
     }
 }

@@ -610,7 +610,9 @@ async fn handle_ws_event(
         return Ok(());
     }
 
-    if pseq != state.last_seq {
+    // Перекрывающая дельта (`0 < pseq < last_seq < seq`) применяется, как у
+    // спота (см. spot/ws.rs): уровни абсолютные, книга после неё верна на seq.
+    if pseq == 0 || pseq > state.last_seq {
         state.resync_count += 1;
         warn!(
             symbol = %symbol,
@@ -623,6 +625,15 @@ async fn handle_ws_event(
         state.book.ready = false;
         request_resub(state, inst_id, resub_tx, now);
         return Ok(());
+    }
+    if pseq < state.last_seq {
+        info!(
+            symbol = %symbol,
+            local_seq = state.last_seq,
+            event_pseq = pseq,
+            event_seq = seq,
+            "Bitget Futures: delta overlaps local book seq, applied"
+        );
     }
 
     state
@@ -807,5 +818,63 @@ mod gap_tests {
         h.feed(books("update", S0 + 1, S0, &[("4.78", "10")])).await;
         assert!(h.emitted().is_empty());
         assert_eq!(h.resubs(), vec![sub_arg("books", INST)]);
+    }
+
+    /// Регрессия: дельта, перекрывающая seq книги (`pseq < local_seq <
+    /// seq`), считалась разрывом — лишняя переподписка. Найдено на споте
+    /// (4 WARN `sequence gap` в логе коллектора 16.12.2026), механизм книги
+    /// фьючерсов тот же.
+    #[tokio::test]
+    async fn regression_overlapping_delta_is_applied() {
+        let mut h = Harness::new();
+        h.feed(books("snapshot", S0, 0, &[("4.77", "264")])).await;
+        h.emitted();
+
+        h.feed(books("update", S0 + 3, S0 - 2, &[("4.77", "300")]))
+            .await;
+        let live = h.emitted();
+        assert_eq!(live.len(), 1, "перекрывающая дельта эмитится");
+        assert_eq!(live[0].sequence, Some(S0 + 3));
+        assert!(h.resubs().is_empty(), "без переподписки");
+        assert!(h.state().book.ready);
+        assert_eq!(h.state().last_seq, S0 + 3);
+        assert_eq!(h.state().book.asks.get(&dec!(4.77)), Some(&dec!(300)));
+
+        h.feed(books("update", S0 + 4, S0 + 3, &[("4.78", "5")]))
+            .await;
+        assert_eq!(h.emitted().len(), 1, "цепочка идёт от seq дельты");
+        assert!(h.resubs().is_empty());
+    }
+
+    /// Дельта не новее книги (`seq ≤ local_seq`) пропускается: ни эмита,
+    /// ни переподписки, книга не меняется.
+    #[tokio::test]
+    async fn delta_not_newer_than_book_is_skipped() {
+        let mut h = Harness::new();
+        h.feed(books("snapshot", S0, 0, &[("4.77", "264")])).await;
+        h.emitted();
+
+        h.feed(books("update", S0, S0 - 3, &[("4.77", "1")])).await;
+        h.feed(books("update", S0 - 1, S0 - 4, &[("4.77", "2")]))
+            .await;
+        assert!(h.emitted().is_empty());
+        assert!(h.resubs().is_empty());
+        assert!(h.state().book.ready);
+        assert_eq!(h.state().last_seq, S0);
+        assert_eq!(h.state().book.asks.get(&dec!(4.77)), Some(&dec!(264)));
+    }
+
+    /// `pseq = 0` в update (биржа сбросила нумерацию) со звеном книги не
+    /// связан — разрыв и переподписка, а не перекрытие.
+    #[tokio::test]
+    async fn update_with_zero_pseq_resubscribes() {
+        let mut h = Harness::new();
+        h.feed(books("snapshot", S0, 0, &[("4.77", "264")])).await;
+        h.emitted();
+
+        h.feed(books("update", S0 + 1, 0, &[("4.77", "300")])).await;
+        assert!(h.emitted().is_empty());
+        assert_eq!(h.resubs(), vec![sub_arg("books", INST)]);
+        assert!(!h.state().book.ready);
     }
 }
