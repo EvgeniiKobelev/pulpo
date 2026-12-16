@@ -232,7 +232,9 @@ pub async fn stream_orderbook(
     config: &ExchangeConfig,
     symbol: &Symbol,
 ) -> Result<BoxStream<OrderBook>> {
-    stream_orderbooks_batch(config, std::slice::from_ref(symbol)).await
+    Ok(books_only(
+        stream_orderbook_events_batch(config, std::slice::from_ref(symbol)).await?,
+    ))
 }
 
 /// Stream real-time trades for a single symbol.
@@ -289,10 +291,13 @@ pub async fn stream_candles(
 ///    пришедшими уровнями (qty=0 — удаление).
 /// 6. Повторный полный снимок (переподписка, реконнект) — diff против
 ///    прежней книги.
-pub async fn stream_orderbooks_batch(
+/// 7. Обрыв соединения — `BookEvent::Stale` всех книг, разрыв — `Stale`
+///    символа. Следующий `Book` символа — книга снова сшита (полный снимок
+///    переподписки).
+pub async fn stream_orderbook_events_batch(
     _config: &ExchangeConfig,
     symbols: &[Symbol],
-) -> Result<BoxStream<OrderBook>> {
+) -> Result<BoxStream<BookEvent>> {
     if symbols.is_empty() {
         return Ok(Box::pin(futures::stream::empty()));
     }
@@ -302,7 +307,7 @@ pub async fn stream_orderbooks_batch(
         .map(|s| obu_stream(&unified_to_gate(s), TOP_LEVELS))
         .collect();
     let (raw, resub_tx) = subscribe_obu(streams).await?;
-    let (out_tx, out_rx) = mpsc::channel::<OrderBook>(8192);
+    let (out_tx, out_rx) = mpsc::channel::<BookEvent>(8192);
     tokio::spawn(maintain_obu(raw, out_tx, resub_tx));
 
     Ok(Box::pin(ReceiverStream::new(out_rx)))
@@ -315,9 +320,15 @@ pub async fn stream_orderbooks_batch(
 /// не до него: без чтения входящих снимков (до 18 КБ на поток) Gate рвёт
 /// соединение посреди подписки. Переподписки ждут конца первичной подписки:
 /// отписка ещё не подписанного потока и его пакет дали бы дубль.
+///
+/// Сообщения `update` идут как `WsFrame::Data`; на каждом обрыве, перед
+/// реконнектом, — одна отметка `WsFrame::Disconnected`.
 async fn subscribe_obu(
     streams: Vec<String>,
-) -> Result<(BoxStream<serde_json::Value>, mpsc::UnboundedSender<String>)> {
+) -> Result<(
+    BoxStream<WsFrame<serde_json::Value>>,
+    mpsc::UnboundedSender<String>,
+)> {
     let (ws_stream, _) = connect_timeout(connect_async(WS_URL))
         .await
         .map_err(|e| GatewayError::WebSocket {
@@ -326,7 +337,7 @@ async fn subscribe_obu(
         })?;
 
     let (resub_tx, mut resub_rx) = mpsc::unbounded_channel::<String>();
-    let (tx, rx) = mpsc::channel::<serde_json::Value>(2048);
+    let (tx, rx) = mpsc::channel::<WsFrame<serde_json::Value>>(2048);
 
     tokio::spawn(async move {
         let mut streams = streams;
@@ -425,7 +436,7 @@ async fn subscribe_obu(
                                 }
                                 if event == "update"
                                     && json.get("result").is_some()
-                                    && tx.send(json).await.is_err()
+                                    && tx.send(WsFrame::Data(json)).await.is_err()
                                 {
                                     break 'outer;
                                 }
@@ -457,6 +468,12 @@ async fn subscribe_obu(
                         break;
                     }
                 }
+            }
+
+            // Отметка обрыва — после всех принятых кадров: шард объявит свои
+            // книги несшитыми до полных снимков переподписки.
+            if tx.send(WsFrame::Disconnected).await.is_err() {
+                break 'outer;
             }
 
             // Реконнект; подписка всех потоков — в начале витка 'outer.
@@ -729,8 +746,8 @@ fn retry_stale_resubs(
 }
 
 async fn maintain_obu(
-    mut raw: BoxStream<serde_json::Value>,
-    out_tx: mpsc::Sender<OrderBook>,
+    mut raw: BoxStream<WsFrame<serde_json::Value>>,
+    out_tx: mpsc::Sender<BookEvent>,
     resub_tx: mpsc::UnboundedSender<String>,
 ) {
     let mut states: HashMap<Symbol, SymbolState> = HashMap::new();
@@ -748,13 +765,18 @@ async fn maintain_obu(
             }
 
             ev = raw.next() => {
-                let Some(json) = ev else {
+                let Some(frame) = ev else {
                     debug!("Gate Spot maintain shard: ws stream ended");
                     return;
                 };
-                let now = Instant::now();
-                if let Err(e) = handle_ws_event(&json, &mut states, &out_tx, &resub_tx, now).await {
-                    debug!(error = %e, "gate spot obu event ignored");
+                match frame {
+                    WsFrame::Data(json) => {
+                        let now = Instant::now();
+                        if let Err(e) = handle_ws_event(&json, &mut states, &out_tx, &resub_tx, now).await {
+                            debug!(error = %e, "gate spot obu event ignored");
+                        }
+                    }
+                    WsFrame::Disconnected => send_disconnected(&states, &out_tx).await,
                 }
             }
 
@@ -765,10 +787,29 @@ async fn maintain_obu(
     }
 }
 
+/// Соединение оборвалось: книги с этого момента могут расходиться с биржей.
+/// Состояние не трогаем — подписка после реконнекта пришлёт полные снимки, и
+/// книги сбросятся на них.
+async fn send_disconnected(
+    states: &HashMap<Symbol, SymbolState>,
+    out_tx: &mpsc::Sender<BookEvent>,
+) {
+    if states.is_empty() {
+        return;
+    }
+    let _ = out_tx
+        .send(BookEvent::Stale {
+            exchange: EXCHANGE,
+            symbols: states.keys().cloned().collect(),
+            reason: StaleReason::Disconnected,
+        })
+        .await;
+}
+
 async fn handle_ws_event(
     json: &serde_json::Value,
     states: &mut HashMap<Symbol, SymbolState>,
-    out_tx: &mpsc::Sender<OrderBook>,
+    out_tx: &mpsc::Sender<BookEvent>,
     resub_tx: &mpsc::UnboundedSender<String>,
     now: Instant,
 ) -> std::result::Result<(), &'static str> {
@@ -823,7 +864,7 @@ async fn handle_ws_event(
                 .book
                 .to_orderbook(EXCHANGE, symbol, event_time, TOP_LEVELS)
         };
-        let _ = out_tx.send(ob).await;
+        let _ = out_tx.send(BookEvent::Book(ob)).await;
         return Ok(());
     }
 
@@ -850,6 +891,14 @@ async fn handle_ws_event(
         );
         state.book.ready = false;
         request_resub(state, &raw.s, resub_tx, now);
+        // До снимка шард по символу молчит — книга потребителя не сшита.
+        let _ = out_tx
+            .send(BookEvent::Stale {
+                exchange: EXCHANGE,
+                symbols: vec![symbol],
+                reason: StaleReason::SequenceGap,
+            })
+            .await;
         return Ok(());
     }
 
@@ -873,7 +922,7 @@ async fn handle_ws_event(
         timestamp_ms: event_time,
         sequence: Some(raw.u),
     };
-    let _ = out_tx.send(ob).await;
+    let _ = out_tx.send(BookEvent::Book(ob)).await;
     Ok(())
 }
 
@@ -925,11 +974,14 @@ mod gap_tests {
 
     struct Harness {
         states: HashMap<Symbol, SymbolState>,
-        out_tx: mpsc::Sender<OrderBook>,
-        out_rx: mpsc::Receiver<OrderBook>,
+        out_tx: mpsc::Sender<BookEvent>,
+        out_rx: mpsc::Receiver<BookEvent>,
         resub_tx: mpsc::UnboundedSender<String>,
         resub_rx: mpsc::UnboundedReceiver<String>,
         now: Instant,
+        /// Принятое из `out_rx`, ещё не забранное `emitted`/`stale`.
+        books: Vec<OrderBook>,
+        stales: Vec<(Vec<Symbol>, StaleReason)>,
     }
 
     impl Harness {
@@ -943,6 +995,19 @@ mod gap_tests {
                 resub_tx,
                 resub_rx,
                 now: Instant::now(),
+                books: Vec::new(),
+                stales: Vec::new(),
+            }
+        }
+
+        fn drain(&mut self) {
+            while let Ok(event) = self.out_rx.try_recv() {
+                match event {
+                    BookEvent::Book(book) => self.books.push(book),
+                    BookEvent::Stale {
+                        symbols, reason, ..
+                    } => self.stales.push((symbols, reason)),
+                }
             }
         }
 
@@ -959,7 +1024,13 @@ mod gap_tests {
         }
 
         fn emitted(&mut self) -> Vec<OrderBook> {
-            std::iter::from_fn(|| self.out_rx.try_recv().ok()).collect()
+            self.drain();
+            std::mem::take(&mut self.books)
+        }
+
+        fn stale(&mut self) -> Vec<(Vec<Symbol>, StaleReason)> {
+            self.drain();
+            std::mem::take(&mut self.stales)
         }
 
         fn resubs(&mut self) -> Vec<String> {
@@ -1006,15 +1077,46 @@ mod gap_tests {
 
         h.feed(delta(U0 + 5, U0 + 6, &[("4.78", "11")])).await;
         assert!(h.emitted().is_empty(), "после разрыва книга не эмитится");
+        assert_eq!(
+            h.stale(),
+            vec![(vec![gate_pair_to_unified(PAIR)], StaleReason::SequenceGap)],
+            "книга объявлена несшитой"
+        );
         assert_eq!(h.resubs(), vec![stream()]);
         assert!(!h.state().book.ready);
 
         h.feed(delta(U0 + 7, U0 + 8, &[("4.78", "12")])).await;
         assert!(h.emitted().is_empty());
+        assert!(h.stale().is_empty(), "одна отметка на разрыв");
         assert!(
             h.resubs().is_empty(),
             "одна переподписка на поток, пока ждём снимок"
         );
+    }
+
+    /// Обрыв соединения: всё принятое до него отдано, затем `Stale` всех
+    /// книг.
+    #[tokio::test]
+    async fn disconnect_marks_all_shard_books_stale() {
+        let frames: BoxStream<WsFrame<serde_json::Value>> = Box::pin(futures::stream::iter([
+            WsFrame::Data(full(U0, &[("4.77", "264")])),
+            WsFrame::Disconnected,
+        ]));
+        let (out_tx, mut out_rx) = mpsc::channel::<BookEvent>(16);
+        let (resub_tx, _resub_rx) = mpsc::unbounded_channel();
+        // Сырой стрим кончился — шард выходит сам.
+        maintain_obu(frames, out_tx, resub_tx).await;
+        assert!(matches!(out_rx.recv().await, Some(BookEvent::Book(_))));
+        match out_rx.recv().await {
+            Some(BookEvent::Stale {
+                symbols, reason, ..
+            }) => {
+                assert_eq!(symbols, vec![gate_pair_to_unified(PAIR)]);
+                assert_eq!(reason, StaleReason::Disconnected);
+            }
+            other => panic!("ждали Stale, пришло {other:?}"),
+        }
+        assert!(out_rx.recv().await.is_none());
     }
 
     /// Регрессия: повторный полный снимок после разрыва эмитит diff против
