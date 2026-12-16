@@ -225,13 +225,18 @@ pub fn parse_kline_row(row: &[String], symbol: Symbol) -> Option<Candle> {
 // WebSocket types
 // ---------------------------------------------------------------------------
 
+/// Сделка топика `publicTrade` V3: `{i, p, v, S, T, L, isRPI}`.
 #[derive(Debug, Deserialize)]
 pub struct BitgetWsTradeRaw {
-    #[serde(rename = "tradeId")]
+    #[serde(rename = "i")]
     pub trade_id: String,
+    #[serde(rename = "S")]
     pub side: String,
+    #[serde(rename = "p")]
     pub price: String,
+    #[serde(rename = "v")]
     pub size: String,
+    #[serde(rename = "T")]
     pub ts: String,
 }
 
@@ -253,9 +258,12 @@ impl BitgetWsTradeRaw {
     }
 }
 
+/// Книга топика `books` V3: `{a, b, seq, pseq, ts, maxdepth}`.
 #[derive(Debug, Deserialize)]
 pub struct BitgetWsOrderBook {
+    #[serde(rename = "a")]
     pub asks: Vec<[serde_json::Value; 2]>,
+    #[serde(rename = "b")]
     pub bids: Vec<[serde_json::Value; 2]>,
     pub ts: String,
     /// Текущий sequence id.
@@ -292,9 +300,32 @@ pub fn parse_book_levels(raw: &[[serde_json::Value; 2]]) -> Vec<(Decimal, Decima
         .collect()
 }
 
-/// Parse a WS candle array: [ts, open, high, low, close, baseVol, quoteVol, usdtVol]
-pub fn parse_ws_kline(row: &[String], symbol: Symbol) -> Option<Candle> {
-    parse_kline_row(row, symbol)
+/// Свеча топика `kline` V3 — объект, а не массив строк, как в v2.
+#[derive(Debug, Deserialize)]
+pub struct BitgetWsKlineRaw {
+    pub start: String,
+    pub open: String,
+    pub high: String,
+    pub low: String,
+    pub close: String,
+    pub volume: String,
+}
+
+impl BitgetWsKlineRaw {
+    pub fn into_candle(self, symbol: Symbol) -> Option<Candle> {
+        Some(Candle {
+            exchange: ExchangeId::BitgetSpot,
+            symbol,
+            open: Decimal::from_str(&self.open).ok()?,
+            high: Decimal::from_str(&self.high).ok()?,
+            low: Decimal::from_str(&self.low).ok()?,
+            close: Decimal::from_str(&self.close).ok()?,
+            volume: Decimal::from_str(&self.volume).ok()?,
+            open_time_ms: self.start.parse::<u64>().ok()?,
+            close_time_ms: 0,
+            is_closed: true,
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -376,22 +407,6 @@ pub fn interval_to_bitget_v3(interval: Interval) -> &'static str {
     }
 }
 
-/// Map a unified Interval to the Bitget WS channel string.
-pub fn interval_to_bitget_ws(interval: Interval) -> &'static str {
-    match interval {
-        Interval::S1 => "candle1m", // S1 unsupported, fallback to 1m
-        Interval::M1 => "candle1m",
-        Interval::M3 => "candle3m",
-        Interval::M5 => "candle5m",
-        Interval::M15 => "candle15m",
-        Interval::M30 => "candle30m",
-        Interval::H1 => "candle1H",
-        Interval::H4 => "candle4H",
-        Interval::D1 => "candle1D",
-        Interval::W1 => "candle1W",
-    }
-}
-
 /// Map a Bitget status string to a unified SymbolStatus.
 ///
 /// `limit_open` — статус спота V3 у пар, которые в v2 были `halt`
@@ -425,17 +440,6 @@ mod tests {
         assert_eq!(interval_to_bitget_v3(Interval::H4), "4H");
         assert_eq!(interval_to_bitget_v3(Interval::D1), "1D");
         assert_eq!(interval_to_bitget_v3(Interval::W1), "1W");
-    }
-
-    #[test]
-    fn test_interval_to_bitget_ws() {
-        assert_eq!(interval_to_bitget_ws(Interval::S1), "candle1m");
-        assert_eq!(interval_to_bitget_ws(Interval::M1), "candle1m");
-        assert_eq!(interval_to_bitget_ws(Interval::M5), "candle5m");
-        assert_eq!(interval_to_bitget_ws(Interval::H1), "candle1H");
-        assert_eq!(interval_to_bitget_ws(Interval::H4), "candle4H");
-        assert_eq!(interval_to_bitget_ws(Interval::D1), "candle1D");
-        assert_eq!(interval_to_bitget_ws(Interval::W1), "candle1W");
     }
 
     #[test]
@@ -694,60 +698,93 @@ mod tests {
         assert!(parse_kline_row(&row, Symbol::new("BTC", "USDT")).is_none());
     }
 
+    /// Кадр `publicTrade` V3 BTCUSDT 16.12.2026 (элемент `data`).
     #[test]
     fn test_ws_trade_conversion() {
         let raw: BitgetWsTradeRaw = serde_json::from_str(
             r#"{
-                "tradeId": "trade-999",
-                "price": "2000.00",
-                "size": "0.5",
-                "side": "sell",
-                "ts": "1700000000000"
+                "i": "1517164884803698690",
+                "p": "42783.03",
+                "v": "0.000001",
+                "S": "buy",
+                "T": "1797446216774",
+                "L": "1517164884803698691",
+                "isRPI": "no"
             }"#,
         )
         .unwrap();
 
-        let trade = raw.into_trade(Symbol::new("ETH", "USDT"));
-        assert_eq!(trade.symbol.base, "ETH");
+        let trade = raw.into_trade(Symbol::new("BTC", "USDT"));
+        assert_eq!(trade.symbol.base, "BTC");
         assert_eq!(trade.symbol.quote, "USDT");
-        assert_eq!(trade.price, dec!(2000.00));
-        assert_eq!(trade.qty, dec!(0.5));
-        assert_eq!(trade.side, Side::Sell);
-        assert_eq!(trade.trade_id, Some("trade-999".to_string()));
-        assert_eq!(trade.timestamp_ms, 1700000000000);
+        assert_eq!(trade.price, dec!(42783.03));
+        assert_eq!(trade.qty, dec!(0.000001));
+        assert_eq!(trade.side, Side::Buy);
+        assert_eq!(trade.trade_id, Some("1517164884803698690".to_string()));
+        assert_eq!(trade.timestamp_ms, 1797446216774);
     }
 
+    /// Кадр `books` V3 BTCUSDT 16.12.2026 (элемент `data`, уровни обрезаны).
     #[test]
     fn test_ws_orderbook_conversion() {
         let raw: BitgetWsOrderBook = serde_json::from_str(
             r#"{
-                "asks": [["50001.00", "2.0"]],
-                "bids": [["50000.00", "1.0"]],
-                "ts": "1700000000000",
-                "checksum": 0,
-                "seq": 100
+                "a": [["42783.85", "0"], ["42785.03", "0.116512"]],
+                "b": [["42778.17", "0.391958"]],
+                "seq": 1146029815283,
+                "pseq": 1146029813782,
+                "ts": "1797446216763",
+                "maxdepth": "1000"
             }"#,
         )
         .unwrap();
 
+        assert_eq!(raw.pseq, Some(1146029813782));
         let ob = raw.into_orderbook(Symbol::new("BTC", "USDT"));
         assert_eq!(ob.exchange, ExchangeId::BitgetSpot);
         assert_eq!(ob.symbol.base, "BTC");
         assert_eq!(ob.symbol.quote, "USDT");
         assert_eq!(ob.bids.len(), 1);
-        assert_eq!(ob.asks.len(), 1);
-        assert_eq!(ob.bids[0].price, dec!(50000.00));
-        assert_eq!(ob.asks[0].price, dec!(50001.00));
-        assert_eq!(ob.sequence, Some(100));
-        assert_eq!(ob.timestamp_ms, 1700000000000);
+        assert_eq!(ob.asks.len(), 2);
+        assert_eq!(ob.bids[0].price, dec!(42778.17));
+        assert_eq!(ob.asks[0].qty, dec!(0));
+        assert_eq!(ob.asks[1].price, dec!(42785.03));
+        assert_eq!(ob.sequence, Some(1146029815283));
+        assert_eq!(ob.timestamp_ms, 1797446216763);
+    }
+
+    /// Кадр `kline` V3 BTCUSDT 1m 16.12.2026 (элемент `data`).
+    #[test]
+    fn test_ws_kline_conversion() {
+        let raw: BitgetWsKlineRaw = serde_json::from_str(
+            r#"{
+                "start": "1797446460000",
+                "open": "42850",
+                "close": "42888.37",
+                "high": "42888.37",
+                "low": "42850",
+                "volume": "1.079951",
+                "turnover": "46288.07401897"
+            }"#,
+        )
+        .unwrap();
+
+        let candle = raw.into_candle(Symbol::new("BTC", "USDT")).unwrap();
+        assert_eq!(candle.exchange, ExchangeId::BitgetSpot);
+        assert_eq!(candle.open_time_ms, 1797446460000);
+        assert_eq!(candle.open, dec!(42850));
+        assert_eq!(candle.high, dec!(42888.37));
+        assert_eq!(candle.low, dec!(42850));
+        assert_eq!(candle.close, dec!(42888.37));
+        assert_eq!(candle.volume, dec!(1.079951));
     }
 
     #[test]
     fn test_ws_orderbook_no_seq() {
         let raw: BitgetWsOrderBook = serde_json::from_str(
             r#"{
-                "asks": [],
-                "bids": [],
+                "a": [],
+                "b": [],
                 "ts": "0"
             }"#,
         )

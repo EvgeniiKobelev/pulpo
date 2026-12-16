@@ -8,10 +8,11 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::{debug, info, warn};
 
-const WS_URL: &str = "wss://ws.bitget.com/v2/ws/public";
+const WS_URL: &str = "wss://ws.bitget.com/v3/ws/public";
 
-/// Канал `books` Bitget'а на снапшоте отдаёт 500 уровней, на update'ах — дельты.
-/// Эмитим всю поддерживаемую глубину.
+/// Топик `books` V3 ведёт окно до 1000 уровней (снимок + дельты по всему
+/// окну). Держим 500: столько же зеркалит коллектор реплея
+/// (`identical_prints`, `book_collector.rs`) — менять только вместе с ним.
 const TOP_LEVELS: usize = 500;
 
 /// Bitget публикует ограничение ~50 подписок на одно соединение. Держим
@@ -32,11 +33,12 @@ const RESUB_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 // ---------------------------------------------------------------------------
 
 /// `periodic_resub` — принудительный re-subscribe каждые 5 мин. Нужен ТОЛЬКО
-/// каналу `books` (освежает stale-уровни, см. комментарий у resub_interval).
-/// На каналах `trade` Bitget в ответ на каждый subscribe шлёт снапшот
+/// каналу `books` (доливает глубину, см. комментарий у resub_interval).
+/// На канале `trade` v2 Bitget в ответ на каждый subscribe слал снапшот
 /// последних трейдов (`action="snapshot"`) — на неликвидах это одни и те же
 /// трейды часами → дубли у потребителей (инцидент: ×1.1–1.6 строк в
-/// ClickHouse-истории, до 283 копий одного принта).
+/// ClickHouse-истории, до 283 копий одного принта). `publicTrade` V3 снапшота
+/// при подписке не прислал (16.12.2026) — пропуск оставлен страховкой.
 async fn subscribe_and_stream(
     args: Vec<serde_json::Value>,
     periodic_resub: bool,
@@ -105,13 +107,13 @@ async fn subscribe_and_stream_inner(
             let mut ping_interval = tokio::time::interval(Duration::from_secs(30));
             ping_interval.tick().await;
 
-            // Bitget WS `books` отдаёт snapshot 200 уровней + дельты, но
-            // дельты приходят только для top-N где N меньше 200. Уровни за
-            // пределами этого N остаются stale в локальной книге pulpo
-            // навсегда (биржа их обновления просто не шлёт). Каждые 5 мин
-            // принудительно перезаписываемся — Bitget отвечает свежим
-            // snapshot, и stale-уровни в LocalOrderBook обновляются
-            // через diff_against_prev на pulpo'шной стороне.
+            // V3 `books` ведёт дельтами окно до 1000 уровней, а книга
+            // держит `TOP_LEVELS`: уровни за ним срезаны, и когда верх
+            // книги съедают, срезанные на освободившееся место не встают —
+            // книга мельчает (биржа шлёт по уровню дельту, только когда он
+            // меняется). Каждые 5 мин принудительно переподписываемся —
+            // Bitget отвечает свежим снимком, глубина доливается через
+            // diff_against_prev на pulpo'шной стороне.
             let mut resub_interval = tokio::time::interval(Duration::from_secs(300));
             resub_interval.tick().await; // первый тик мгновенный, скипаем
             idle.touch();
@@ -231,11 +233,11 @@ async fn subscribe_and_stream_inner(
     Ok(Box::pin(ReceiverStream::new(rx)))
 }
 
-fn sub_arg(channel: &str, inst_id: &str) -> serde_json::Value {
+fn sub_arg(topic: &str, symbol: &str) -> serde_json::Value {
     serde_json::json!({
-        "instType": "SPOT",
-        "channel": channel,
-        "instId": inst_id
+        "instType": "spot",
+        "topic": topic,
+        "symbol": symbol
     })
 }
 
@@ -252,7 +254,7 @@ pub async fn stream_orderbook(
 
 pub async fn stream_trades(_config: &ExchangeConfig, symbol: &Symbol) -> Result<BoxStream<Trade>> {
     let inst_id = unified_to_bitget(symbol);
-    let arg = sub_arg("trade", &inst_id);
+    let arg = sub_arg("publicTrade", &inst_id);
     let sym = symbol.clone();
     let raw_stream = subscribe_and_stream(vec![arg], false).await?;
 
@@ -287,21 +289,23 @@ pub async fn stream_candles(
     interval: Interval,
 ) -> Result<BoxStream<Candle>> {
     let inst_id = unified_to_bitget(symbol);
-    let channel = interval_to_bitget_ws(interval);
-    let arg = sub_arg(channel, &inst_id);
+    // Интервал свечей V3 — отдельное поле arg, а не имя канала, как в v2.
+    let arg = serde_json::json!({
+        "instType": "spot",
+        "topic": "kline",
+        "symbol": inst_id,
+        "interval": interval_to_bitget_v3(interval)
+    });
     let sym = symbol.clone();
     let raw_stream = subscribe_and_stream(vec![arg], false).await?;
 
     Ok(Box::pin(raw_stream.filter_map(move |json| {
         let sym = sym.clone();
         async move {
-            let data = json.get("data")?.as_array()?;
-            let first = data.first()?.as_array()?;
-            let row: Vec<String> = first
-                .iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect();
-            parse_ws_kline(&row, sym)
+            let first = json.get("data")?.as_array()?.first()?.clone();
+            serde_json::from_value::<BitgetWsKlineRaw>(first)
+                .ok()?
+                .into_candle(sym)
         }
     })))
 }
@@ -310,12 +314,13 @@ pub async fn stream_candles(
 // Batch (multi-symbol) streams — с поддержкой LocalOrderBook
 // ---------------------------------------------------------------------------
 
-/// Стрим консистентного стакана (top-500) для множества символов через канал
-/// `books`. Поддерживает локальный стакан per-symbol по схеме Bitget:
+/// Стрим консистентного стакана (top-500) для множества символов через топик
+/// `books` V3. Поддерживает локальный стакан per-symbol по схеме Bitget:
 ///
-/// 1. После subscribe канал шлёт `action="snapshot"` (500 уровней) → reset.
+/// 1. После subscribe топик шлёт `action="snapshot"` (до 1000 уровней,
+///    книга держит 500) → reset.
 /// 2. Дальнейшие `action="update"` валидируются: `pseq == local.last_seq`.
-/// 3. На gap → переподписка этого instId на том же соединении: Bitget
+/// 3. На gap → переподписка этого символа на том же соединении: Bitget
 ///    отвечает WS-снапшотом с seq; дельты до него не копим.
 /// 4. На initial sync эмитим top-500.
 /// 5. Каждый update эмитится как `OrderBook` с пришедшими уровнями.
@@ -360,7 +365,7 @@ pub async fn stream_trades_batch(
     for chunk in symbols.chunks(CHUNK_SIZE) {
         let args: Vec<serde_json::Value> = chunk
             .iter()
-            .map(|s| sub_arg("trade", &unified_to_bitget(s)))
+            .map(|s| sub_arg("publicTrade", &unified_to_bitget(s)))
             .collect();
         let raw_stream = subscribe_and_stream(args, false).await?;
         let chunk_stream: BoxStream<Trade> = Box::pin(
@@ -372,7 +377,7 @@ pub async fn stream_trades_batch(
                         continue;
                     }
                     let arg = json.get("arg")?;
-                    let inst_id = arg.get("instId")?.as_str()?;
+                    let inst_id = arg.get("symbol")?.as_str()?;
                     let symbol = bitget_symbol_to_unified(inst_id);
                     let data = json.get("data")?;
                     if let Ok(trades) =
@@ -425,12 +430,12 @@ impl SymbolState {
 }
 
 /// Книга символа разошлась с биржей (разрыв seq или дельта до снапшота):
-/// просим у Bitget свежий WS-снапшот переподпиской одного instId.
+/// просим у Bitget свежий WS-снапшот переподпиской одного символа.
 ///
-/// REST-снапшот Bitget сюда не годится: в нём нет seq. Подставленный вместо
-/// seq `timestamp_ms` (~1.8e12) всегда больше WS-seq, и все следующие дельты
-/// отбрасывались как старые — книга замерзала до плановой переподписки
-/// (до 300 с) и копила фантомы. Плюс REST отдаёт 150 уровней против 200 у WS.
+/// REST-снапшот Bitget сюда не годится: в нём нет seq (нет и в V3). Подставленный
+/// вместо seq `timestamp_ms` (~1.8e12) всегда больше WS-seq, и все следующие
+/// дельты отбрасывались как старые — книга замерзала до плановой переподписки
+/// (до 300 с) и копила фантомы.
 fn request_resub(
     state: &mut SymbolState,
     inst_id: &str,
@@ -518,9 +523,9 @@ async fn handle_ws_event(
 ) -> std::result::Result<(), &'static str> {
     let arg = json.get("arg").ok_or("no arg")?;
     let inst_id = arg
-        .get("instId")
+        .get("symbol")
         .and_then(|v| v.as_str())
-        .ok_or("no instId")?;
+        .ok_or("no symbol")?;
     let symbol = bitget_symbol_to_unified(inst_id);
 
     let action = json.get("action").and_then(|v| v.as_str()).unwrap_or("");
@@ -640,14 +645,16 @@ mod gap_tests {
         let levels: Vec<serde_json::Value> = asks.iter().map(|(p, q)| json!([p, q])).collect();
         json!({
             "action": action,
-            "arg": {"instType": "SPOT", "channel": "books", "instId": INST},
+            "arg": {"instType": "spot", "topic": "books", "symbol": INST},
             "data": [{
-                "bids": [["4.70", "100"]],
-                "asks": levels,
-                "ts": "1795287201394",
+                "a": levels,
+                "b": [["4.70", "100"]],
                 "seq": seq,
-                "pseq": pseq
-            }]
+                "pseq": pseq,
+                "ts": "1795287201394",
+                "maxdepth": "1000"
+            }],
+            "ts": 1795287201400u64
         })
     }
 

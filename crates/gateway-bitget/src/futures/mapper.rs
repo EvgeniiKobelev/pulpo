@@ -5,8 +5,7 @@ use std::str::FromStr;
 
 // Re-use spot helpers
 pub use crate::spot::mapper::{
-    bitget_status_to_unified, bitget_symbol_to_unified, interval_to_bitget_ws, unified_to_bitget,
-    BitgetResponse,
+    bitget_status_to_unified, bitget_symbol_to_unified, unified_to_bitget, BitgetResponse,
 };
 
 // ---------------------------------------------------------------------------
@@ -444,6 +443,22 @@ pub fn interval_to_bitget_rest(interval: Interval) -> &'static str {
     }
 }
 
+/// Map a unified Interval to the Bitget v2 WS channel string.
+pub fn interval_to_bitget_ws(interval: Interval) -> &'static str {
+    match interval {
+        Interval::S1 => "candle1m", // S1 unsupported, fallback to 1m
+        Interval::M1 => "candle1m",
+        Interval::M3 => "candle3m",
+        Interval::M5 => "candle5m",
+        Interval::M15 => "candle15m",
+        Interval::M30 => "candle30m",
+        Interval::H1 => "candle1H",
+        Interval::H4 => "candle4H",
+        Interval::D1 => "candle1D",
+        Interval::W1 => "candle1W",
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -465,6 +480,17 @@ mod tests {
         assert_eq!(interval_to_bitget_rest(Interval::H4), "4h");
         assert_eq!(interval_to_bitget_rest(Interval::D1), "1day");
         assert_eq!(interval_to_bitget_rest(Interval::W1), "1week");
+    }
+
+    #[test]
+    fn test_interval_to_bitget_ws() {
+        assert_eq!(interval_to_bitget_ws(Interval::S1), "candle1m");
+        assert_eq!(interval_to_bitget_ws(Interval::M1), "candle1m");
+        assert_eq!(interval_to_bitget_ws(Interval::M5), "candle5m");
+        assert_eq!(interval_to_bitget_ws(Interval::H1), "candle1H");
+        assert_eq!(interval_to_bitget_ws(Interval::H4), "candle4H");
+        assert_eq!(interval_to_bitget_ws(Interval::D1), "candle1D");
+        assert_eq!(interval_to_bitget_ws(Interval::W1), "candle1W");
     }
 
     /// Регрессия: `candles()` разворачивал ответ («Bitget returns newest
