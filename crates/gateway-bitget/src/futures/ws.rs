@@ -334,8 +334,9 @@ pub async fn stream_liquidations(
 // Batch (multi-symbol) streams — с поддержкой LocalOrderBook
 // ---------------------------------------------------------------------------
 
-/// См. spot/ws.rs::stream_orderbooks_batch — та же логика, разница только
-/// в instType=USDT-FUTURES.
+/// См. spot/ws.rs::stream_orderbook_events_batch — та же логика книги,
+/// разница только в instType=USDT-FUTURES. Отметок `BookEvent::Stale`
+/// фьючерсы не шлют (коллектор реплея их книги не пишет).
 pub async fn stream_orderbooks_batch(
     _config: &ExchangeConfig,
     symbols: &[Symbol],

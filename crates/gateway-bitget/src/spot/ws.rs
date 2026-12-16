@@ -43,7 +43,9 @@ async fn subscribe_and_stream(
     args: Vec<serde_json::Value>,
     periodic_resub: bool,
 ) -> Result<BoxStream<serde_json::Value>> {
-    subscribe_and_stream_inner(args, periodic_resub, None).await
+    Ok(ws_data(
+        subscribe_and_stream_inner(args, periodic_resub, None).await?,
+    ))
 }
 
 /// Поток `books` с каналом переподписки отдельных символов: шард шлёт туда
@@ -52,7 +54,7 @@ async fn subscribe_and_stream(
 async fn subscribe_books(
     args: Vec<serde_json::Value>,
 ) -> Result<(
-    BoxStream<serde_json::Value>,
+    BoxStream<WsFrame<serde_json::Value>>,
     mpsc::UnboundedSender<serde_json::Value>,
 )> {
     let (resub_tx, resub_rx) = mpsc::unbounded_channel();
@@ -70,11 +72,13 @@ async fn next_resub(
     }
 }
 
+/// Кадры с `data` идут как `WsFrame::Data`; на каждом обрыве, перед
+/// реконнектом, — одна отметка `WsFrame::Disconnected`.
 async fn subscribe_and_stream_inner(
     args: Vec<serde_json::Value>,
     periodic_resub: bool,
     mut resub_rx: Option<mpsc::UnboundedReceiver<serde_json::Value>>,
-) -> Result<BoxStream<serde_json::Value>> {
+) -> Result<BoxStream<WsFrame<serde_json::Value>>> {
     let (ws_stream, _) =
         connect_timeout(connect_async(WS_URL))
             .await
@@ -94,7 +98,7 @@ async fn subscribe_and_stream_inner(
             message: e.to_string(),
         })?;
 
-    let (tx, rx) = mpsc::channel::<serde_json::Value>(2048);
+    let (tx, rx) = mpsc::channel::<WsFrame<serde_json::Value>>(2048);
 
     tokio::spawn(async move {
         let mut write = write;
@@ -160,7 +164,7 @@ async fn subscribe_and_stream_inner(
                                         continue;
                                     }
                                     if json.get("data").is_some()
-                                        && tx.send(json).await.is_err()
+                                        && tx.send(WsFrame::Data(json)).await.is_err()
                                     {
                                         break 'outer;
                                     }
@@ -193,6 +197,12 @@ async fn subscribe_and_stream_inner(
                         break;
                     }
                 }
+            }
+
+            // Отметка обрыва — после всех принятых кадров: шард объявит свои
+            // книги несшитыми до снапшота переподписки.
+            if tx.send(WsFrame::Disconnected).await.is_err() {
+                break 'outer;
             }
 
             loop {
@@ -249,7 +259,9 @@ pub async fn stream_orderbook(
     config: &ExchangeConfig,
     symbol: &Symbol,
 ) -> Result<BoxStream<OrderBook>> {
-    stream_orderbooks_batch(config, std::slice::from_ref(symbol)).await
+    Ok(books_only(
+        stream_orderbook_events_batch(config, std::slice::from_ref(symbol)).await?,
+    ))
 }
 
 pub async fn stream_trades(_config: &ExchangeConfig, symbol: &Symbol) -> Result<BoxStream<Trade>> {
@@ -326,10 +338,13 @@ pub async fn stream_candles(
 /// 4. На initial sync эмитим top-500.
 /// 5. Каждый update эмитится как `OrderBook` с пришедшими уровнями.
 /// 6. На re-sync — diff между старой и новой книгой.
-pub async fn stream_orderbooks_batch(
+/// 7. Обрыв соединения шарда — `BookEvent::Stale` всех его книг, gap —
+///    `Stale` символа. Следующий `Book` символа — книга снова сшита (снапшот
+///    переподписки).
+pub async fn stream_orderbook_events_batch(
     _config: &ExchangeConfig,
     symbols: &[Symbol],
-) -> Result<BoxStream<OrderBook>> {
+) -> Result<BoxStream<BookEvent>> {
     let all_args: Vec<serde_json::Value> = symbols
         .iter()
         .map(|s| sub_arg("books", &unified_to_bitget(s)))
@@ -344,7 +359,7 @@ pub async fn stream_orderbooks_batch(
         );
     }
 
-    let (out_tx, out_rx) = mpsc::channel::<OrderBook>(8192);
+    let (out_tx, out_rx) = mpsc::channel::<BookEvent>(8192);
 
     for chunk in all_args.chunks(MAX_ARGS_PER_CONNECTION) {
         let (raw, resub_tx) = subscribe_books(chunk.to_vec()).await?;
@@ -478,8 +493,8 @@ fn retry_stale_resubs(
 }
 
 async fn maintain_shard(
-    mut raw: BoxStream<serde_json::Value>,
-    out_tx: mpsc::Sender<OrderBook>,
+    mut raw: BoxStream<WsFrame<serde_json::Value>>,
+    out_tx: mpsc::Sender<BookEvent>,
     resub_tx: mpsc::UnboundedSender<serde_json::Value>,
 ) {
     let mut states: HashMap<Symbol, SymbolState> = HashMap::new();
@@ -498,13 +513,18 @@ async fn maintain_shard(
             }
 
             ev = raw.next() => {
-                let Some(json) = ev else {
+                let Some(frame) = ev else {
                     debug!("Bitget Spot maintain shard: ws stream ended");
                     return;
                 };
-                let now = Instant::now();
-                if let Err(e) = handle_ws_event(&json, &mut states, &out_tx, &resub_tx, now).await {
-                    debug!(error = %e, "bitget spot ws event ignored");
+                match frame {
+                    WsFrame::Data(json) => {
+                        let now = Instant::now();
+                        if let Err(e) = handle_ws_event(&json, &mut states, &out_tx, &resub_tx, now).await {
+                            debug!(error = %e, "bitget spot ws event ignored");
+                        }
+                    }
+                    WsFrame::Disconnected => send_disconnected(&states, &out_tx).await,
                 }
             }
 
@@ -515,10 +535,29 @@ async fn maintain_shard(
     }
 }
 
+/// Соединение шарда оборвалось: его книги с этого момента могут расходиться
+/// с биржей. Состояние не трогаем — переподписка после реконнекта пришлёт
+/// снапшот, и книга сбросится на него.
+async fn send_disconnected(
+    states: &HashMap<Symbol, SymbolState>,
+    out_tx: &mpsc::Sender<BookEvent>,
+) {
+    if states.is_empty() {
+        return;
+    }
+    let _ = out_tx
+        .send(BookEvent::Stale {
+            exchange: ExchangeId::BitgetSpot,
+            symbols: states.keys().cloned().collect(),
+            reason: StaleReason::Disconnected,
+        })
+        .await;
+}
+
 async fn handle_ws_event(
     json: &serde_json::Value,
     states: &mut HashMap<Symbol, SymbolState>,
-    out_tx: &mpsc::Sender<OrderBook>,
+    out_tx: &mpsc::Sender<BookEvent>,
     resub_tx: &mpsc::UnboundedSender<serde_json::Value>,
     now: Instant,
 ) -> std::result::Result<(), &'static str> {
@@ -584,7 +623,7 @@ async fn handle_ws_event(
                 .book
                 .to_orderbook(ExchangeId::BitgetSpot, symbol, event_time, TOP_LEVELS)
         };
-        let _ = out_tx.send(ob).await;
+        let _ = out_tx.send(BookEvent::Book(ob)).await;
         return Ok(());
     }
 
@@ -623,6 +662,14 @@ async fn handle_ws_event(
         );
         state.book.ready = false;
         request_resub(state, inst_id, resub_tx, now);
+        // До снапшота шард по символу молчит — книга потребителя не сшита.
+        let _ = out_tx
+            .send(BookEvent::Stale {
+                exchange: ExchangeId::BitgetSpot,
+                symbols: vec![symbol],
+                reason: StaleReason::SequenceGap,
+            })
+            .await;
         return Ok(());
     }
     if pseq < state.last_seq {
@@ -648,7 +695,7 @@ async fn handle_ws_event(
         timestamp_ms: event_time,
         sequence: Some(seq),
     };
-    let _ = out_tx.send(ob).await;
+    let _ = out_tx.send(BookEvent::Book(ob)).await;
     Ok(())
 }
 
@@ -680,11 +727,14 @@ mod gap_tests {
 
     struct Harness {
         states: HashMap<Symbol, SymbolState>,
-        out_tx: mpsc::Sender<OrderBook>,
-        out_rx: mpsc::Receiver<OrderBook>,
+        out_tx: mpsc::Sender<BookEvent>,
+        out_rx: mpsc::Receiver<BookEvent>,
         resub_tx: mpsc::UnboundedSender<serde_json::Value>,
         resub_rx: mpsc::UnboundedReceiver<serde_json::Value>,
         now: Instant,
+        /// Принятое из `out_rx`, ещё не забранное `emitted`/`stale`.
+        books: Vec<OrderBook>,
+        stales: Vec<(Vec<Symbol>, StaleReason)>,
     }
 
     impl Harness {
@@ -698,6 +748,19 @@ mod gap_tests {
                 resub_tx,
                 resub_rx,
                 now: Instant::now(),
+                books: Vec::new(),
+                stales: Vec::new(),
+            }
+        }
+
+        fn drain(&mut self) {
+            while let Ok(event) = self.out_rx.try_recv() {
+                match event {
+                    BookEvent::Book(book) => self.books.push(book),
+                    BookEvent::Stale {
+                        symbols, reason, ..
+                    } => self.stales.push((symbols, reason)),
+                }
             }
         }
 
@@ -714,7 +777,13 @@ mod gap_tests {
         }
 
         fn emitted(&mut self) -> Vec<OrderBook> {
-            std::iter::from_fn(|| self.out_rx.try_recv().ok()).collect()
+            self.drain();
+            std::mem::take(&mut self.books)
+        }
+
+        fn stale(&mut self) -> Vec<(Vec<Symbol>, StaleReason)> {
+            self.drain();
+            std::mem::take(&mut self.stales)
         }
 
         fn resubs(&mut self) -> Vec<serde_json::Value> {
@@ -741,16 +810,47 @@ mod gap_tests {
         h.feed(books("update", S0 + 5, S0 + 4, &[("4.78", "11")]))
             .await;
         assert!(h.emitted().is_empty(), "после разрыва книга не эмитится");
+        assert_eq!(
+            h.stale(),
+            vec![(vec![bitget_symbol_to_unified(INST)], StaleReason::SequenceGap)],
+            "книга объявлена несшитой"
+        );
         assert_eq!(h.resubs(), vec![sub_arg("books", INST)]);
         assert!(!h.state().book.ready);
 
         h.feed(books("update", S0 + 6, S0 + 5, &[("4.78", "12")]))
             .await;
         assert!(h.emitted().is_empty());
+        assert!(h.stale().is_empty(), "одна отметка на разрыв");
         assert!(
             h.resubs().is_empty(),
             "одна переподписка на символ, пока ждём снапшот"
         );
+    }
+
+    /// Обрыв соединения: всё принятое до него отдано, затем `Stale` всех
+    /// книг шарда.
+    #[tokio::test]
+    async fn disconnect_marks_all_shard_books_stale() {
+        let frames: BoxStream<WsFrame<serde_json::Value>> = Box::pin(futures::stream::iter([
+            WsFrame::Data(books("snapshot", S0, 0, &[("4.77", "264")])),
+            WsFrame::Disconnected,
+        ]));
+        let (out_tx, mut out_rx) = mpsc::channel::<BookEvent>(16);
+        let (resub_tx, _resub_rx) = mpsc::unbounded_channel();
+        // Сырой стрим кончился — шард выходит сам.
+        maintain_shard(frames, out_tx, resub_tx).await;
+        assert!(matches!(out_rx.recv().await, Some(BookEvent::Book(_))));
+        match out_rx.recv().await {
+            Some(BookEvent::Stale {
+                symbols, reason, ..
+            }) => {
+                assert_eq!(symbols, vec![bitget_symbol_to_unified(INST)]);
+                assert_eq!(reason, StaleReason::Disconnected);
+            }
+            other => panic!("ждали Stale, пришло {other:?}"),
+        }
+        assert!(out_rx.recv().await.is_none());
     }
 
     /// Регрессия: после разрыва снапшот переподписки исправляет книгу, и
@@ -818,6 +918,7 @@ mod gap_tests {
         let mut h = Harness::new();
         h.feed(books("update", S0 + 1, S0, &[("4.78", "10")])).await;
         assert!(h.emitted().is_empty());
+        assert!(h.stale().is_empty(), "книги ещё не было — отмечать нечего");
         assert_eq!(h.resubs(), vec![sub_arg("books", INST)]);
     }
 
