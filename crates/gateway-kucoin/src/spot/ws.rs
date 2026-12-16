@@ -5,7 +5,7 @@ use futures::{SinkExt, StreamExt};
 use gateway_core::*;
 use rust_decimal::Decimal;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -491,9 +491,12 @@ fn apply_l2(book: &mut LocalOrderBook, diff: &L2Diff) -> L2Apply {
 async fn maintain_l2(
     mut rx: mpsc::Receiver<KucoinWsMessage>,
     out_tx: mpsc::Sender<OrderBook>,
-    rest: Arc<KucoinRest>,
+    source: Arc<dyn SnapshotSource>,
 ) {
     let mut states: HashMap<Symbol, SymbolState> = HashMap::new();
+    // Ключ отвергнут на текущем WS-соединении — снимки публичные; сбрасывает
+    // `welcome` (в том числе плановое переподключение раз в 24 ч).
+    let key_rejected = Arc::new(AtomicBool::new(false));
     let (snap_tx, mut snap_rx) = mpsc::channel::<SnapshotMsg>(256);
     let (boot_tx, mut boot_rx) = mpsc::unbounded_channel::<Symbol>();
 
@@ -514,7 +517,7 @@ async fn maintain_l2(
             }
 
             Some(symbol) = boot_rx.recv() => {
-                spawn_bootstrap(symbol, rest.clone(), snap_tx.clone());
+                spawn_bootstrap(symbol, source.clone(), key_rejected.clone(), snap_tx.clone());
             }
 
             msg = rx.recv() => {
@@ -523,7 +526,7 @@ async fn maintain_l2(
                     return;
                 };
                 if msg.msg_type == "welcome" {
-                    resync_all(&mut states, &boot_tx);
+                    resync_all(&mut states, &boot_tx, &key_rejected);
                     continue;
                 }
                 let Some(data) = msg.data else {
@@ -560,8 +563,13 @@ fn request_snapshot(
 /// WS (пере)подключился: сообщения, пропущенные без связи, не придут, а
 /// тихая книга может не прислать нового и через минуту — все книги
 /// соединения пересинхронизируются REST-снимком сразу (эмит — diff против
-/// прежней книги).
-fn resync_all(states: &mut HashMap<Symbol, SymbolState>, boot_tx: &mpsc::UnboundedSender<Symbol>) {
+/// прежней книги). Отвергнутый на прошлом соединении ключ пробуем снова.
+fn resync_all(
+    states: &mut HashMap<Symbol, SymbolState>,
+    boot_tx: &mpsc::UnboundedSender<Symbol>,
+    key_rejected: &AtomicBool,
+) {
+    key_rejected.store(false, Ordering::Relaxed);
     let mut resynced = 0usize;
     for (symbol, state) in states.iter_mut() {
         state.buffer.clear();
@@ -733,55 +741,106 @@ async fn handle_snapshot(
     let _ = out_tx.send(ob).await;
 }
 
-/// REST-снимок одного символа в фоне: через глобальный лимитер, с повтором.
-/// 429 (квота пула Spot) и прочие ошибки — экспоненциальный backoff.
-fn spawn_bootstrap(symbol: Symbol, rest: Arc<KucoinRest>, snap_tx: mpsc::Sender<SnapshotMsg>) {
-    tokio::spawn(async move {
-        let mut backoff = Duration::from_secs(1);
-        loop {
-            // Шард вышел — снимок больше некому применять.
-            if snap_tx.is_closed() {
-                return;
-            }
-            spot_limiter().acquire(SNAPSHOT_WEIGHT).await;
-            // Пока стояли в очереди лимитера, шард мог выйти — не тратим вес.
-            if snap_tx.is_closed() {
-                return;
-            }
-            match rest.full_orderbook(&symbol).await {
-                Ok(ob) => {
-                    let Some(sequence) = ob.sequence else {
-                        warn!(symbol = %symbol, "KuCoin Spot snapshot missing sequence, retrying");
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(Duration::from_secs(60));
-                        continue;
-                    };
-                    let _ = snap_tx
-                        .send(SnapshotMsg {
-                            symbol,
-                            sequence,
-                            time: ob.timestamp_ms,
-                            bids: ob.bids.iter().map(|l| (l.price, l.qty)).collect(),
-                            asks: ob.asks.iter().map(|l| (l.price, l.qty)).collect(),
-                        })
-                        .await;
-                    return;
-                }
-                Err(e) => {
-                    let rate_limited = matches!(e, GatewayError::Rest { status: Some(429), .. });
-                    warn!(
-                        symbol = %symbol,
-                        error = %e,
-                        rate_limited,
-                        backoff_ms = backoff.as_millis() as u64,
-                        "KuCoin Spot REST snapshot failed"
-                    );
+/// Источник REST-снимков бутстрапа: в проде — `KucoinRest`, в тестах — фейк.
+#[async_trait::async_trait]
+trait SnapshotSource: Send + Sync {
+    /// Полный стакан по ключу (без ключа — публичный `level2_100`).
+    async fn full_orderbook(&self, symbol: &Symbol) -> Result<OrderBook>;
+    /// Публичный `level2_100`.
+    async fn public_orderbook(&self, symbol: &Symbol) -> Result<OrderBook>;
+}
+
+#[async_trait::async_trait]
+impl SnapshotSource for KucoinRest {
+    async fn full_orderbook(&self, symbol: &Symbol) -> Result<OrderBook> {
+        KucoinRest::full_orderbook(self, symbol).await
+    }
+
+    async fn public_orderbook(&self, symbol: &Symbol) -> Result<OrderBook> {
+        self.orderbook(symbol, 100).await
+    }
+}
+
+fn spawn_bootstrap(
+    symbol: Symbol,
+    source: Arc<dyn SnapshotSource>,
+    key_rejected: Arc<AtomicBool>,
+    snap_tx: mpsc::Sender<SnapshotMsg>,
+) {
+    tokio::spawn(bootstrap_snapshot(symbol, source, key_rejected, snap_tx));
+}
+
+/// REST-снимок одного символа: через глобальный лимитер, с повтором.
+///
+/// Отказ ключа (`GatewayError::Auth`: 401/403, коды 400001–400007) — до
+/// конца WS-соединения снимки всех книг шарда берутся публичные
+/// (`level2_100`, как без ключа) и сразу, без паузы; один `warn!` на
+/// соединение. 429 (квота пула Spot) и прочие ошибки — экспоненциальный
+/// backoff без отката.
+async fn bootstrap_snapshot(
+    symbol: Symbol,
+    source: Arc<dyn SnapshotSource>,
+    key_rejected: Arc<AtomicBool>,
+    snap_tx: mpsc::Sender<SnapshotMsg>,
+) {
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        // Шард вышел — снимок больше некому применять.
+        if snap_tx.is_closed() {
+            return;
+        }
+        spot_limiter().acquire(SNAPSHOT_WEIGHT).await;
+        // Пока стояли в очереди лимитера, шард мог выйти — не тратим вес.
+        if snap_tx.is_closed() {
+            return;
+        }
+        let use_key = !key_rejected.load(Ordering::Relaxed);
+        let result = if use_key {
+            source.full_orderbook(&symbol).await
+        } else {
+            source.public_orderbook(&symbol).await
+        };
+        match result {
+            Ok(ob) => {
+                let Some(sequence) = ob.sequence else {
+                    warn!(symbol = %symbol, "KuCoin Spot snapshot missing sequence, retrying");
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(Duration::from_secs(60));
+                    continue;
+                };
+                let _ = snap_tx
+                    .send(SnapshotMsg {
+                        symbol,
+                        sequence,
+                        time: ob.timestamp_ms,
+                        bids: ob.bids.iter().map(|l| (l.price, l.qty)).collect(),
+                        asks: ob.asks.iter().map(|l| (l.price, l.qty)).collect(),
+                    })
+                    .await;
+                return;
+            }
+            Err(GatewayError::Auth { message, .. }) if use_key => {
+                if !key_rejected.swap(true, Ordering::Relaxed) {
+                    warn!(
+                        symbol = %symbol,
+                        "KuCoin: ключ отвергнут ({message}), стакан с публичного снимка 100 уровней"
+                    );
                 }
             }
+            Err(e) => {
+                let rate_limited = matches!(e, GatewayError::Rest { status: Some(429), .. });
+                warn!(
+                    symbol = %symbol,
+                    error = %e,
+                    rate_limited,
+                    backoff_ms = backoff.as_millis() as u64,
+                    "KuCoin Spot REST snapshot failed"
+                );
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(60));
+            }
         }
-    });
+    }
 }
 
 #[cfg(test)]
@@ -964,12 +1023,125 @@ mod resync_tests {
         let (out_tx, _out_rx) = mpsc::channel::<OrderBook>(16);
         let (boot_tx, mut boot_rx) = mpsc::unbounded_channel::<Symbol>();
         let mut states = ready_states(&out_tx).await;
+        let key_rejected = AtomicBool::new(false);
 
-        resync_all(&mut states, &boot_tx);
+        resync_all(&mut states, &boot_tx, &key_rejected);
         assert!(!states[&btc()].book.ready);
         assert_eq!(boot_rx.try_recv().ok(), Some(btc()));
-        resync_all(&mut states, &boot_tx);
+        resync_all(&mut states, &boot_tx, &key_rejected);
         assert!(boot_rx.try_recv().is_err(), "снимок уже запрошен");
+    }
+
+    /// Фейковый REST: ответы полного стакана по очереди (дальше — успех),
+    /// публичный снимок всегда успешен.
+    struct FakeRest {
+        full: std::sync::Mutex<VecDeque<Result<OrderBook>>>,
+        full_calls: std::sync::atomic::AtomicUsize,
+        public_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FakeRest {
+        fn new(full: Vec<Result<OrderBook>>) -> Arc<Self> {
+            Arc::new(Self {
+                full: std::sync::Mutex::new(full.into()),
+                full_calls: Default::default(),
+                public_calls: Default::default(),
+            })
+        }
+
+        fn calls(&self) -> (usize, usize) {
+            (
+                self.full_calls.load(Ordering::Relaxed),
+                self.public_calls.load(Ordering::Relaxed),
+            )
+        }
+    }
+
+    fn rest_book(sequence: u64) -> OrderBook {
+        OrderBook {
+            exchange: EXCHANGE,
+            symbol: btc(),
+            bids: vec![Level::new(dec!(70), dec!(5))],
+            asks: vec![Level::new(dec!(71), dec!(5))],
+            timestamp_ms: 1,
+            sequence: Some(sequence),
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SnapshotSource for FakeRest {
+        async fn full_orderbook(&self, _symbol: &Symbol) -> Result<OrderBook> {
+            self.full_calls.fetch_add(1, Ordering::Relaxed);
+            let next = self.full.lock().expect("fake lock").pop_front();
+            next.unwrap_or_else(|| Ok(rest_book(S0)))
+        }
+
+        async fn public_orderbook(&self, _symbol: &Symbol) -> Result<OrderBook> {
+            self.public_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(rest_book(S0))
+        }
+    }
+
+    fn key_rejection() -> GatewayError {
+        GatewayError::Auth {
+            exchange: EXCHANGE,
+            message: "code 400003, HTTP 401: The API key does not exist or site mismatch.".into(),
+        }
+    }
+
+    /// Регрессия: отвергнутый ключ (401 `400003`) не оставляет книгу без
+    /// данных — снимок берётся публичный, книга сшивается и эмитится; до
+    /// конца соединения ключ больше не пробуем, после переподключения —
+    /// снова.
+    #[tokio::test]
+    async fn regression_rejected_key_falls_back_to_public_snapshot() {
+        let fake = FakeRest::new(vec![Err(key_rejection())]);
+        let key_rejected = Arc::new(AtomicBool::new(false));
+        let (snap_tx, mut snap_rx) = mpsc::channel::<SnapshotMsg>(4);
+
+        bootstrap_snapshot(btc(), fake.clone(), key_rejected.clone(), snap_tx.clone()).await;
+        let snap = snap_rx.try_recv().expect("публичный снимок доставлен");
+        assert_eq!(fake.calls(), (1, 1));
+        assert!(key_rejected.load(Ordering::Relaxed));
+
+        let mut st = SymbolState::new();
+        st.buffer
+            .push_back(diff(S0 + 1, S0 + 1, vec![change(dec!(73), dec!(2), S0 + 1)]));
+        let mut states = HashMap::from([(btc(), st)]);
+        let (out_tx, mut out_rx) = mpsc::channel::<OrderBook>(16);
+        handle_snapshot(snap, &mut states, &out_tx).await;
+        assert!(states[&btc()].book.ready);
+        assert_eq!(states[&btc()].book.last_update_id, S0 + 1);
+        let initial = out_rx.try_recv().expect("книга эмитится");
+        assert_eq!(initial.asks.len(), 2);
+
+        bootstrap_snapshot(btc(), fake.clone(), key_rejected.clone(), snap_tx.clone()).await;
+        assert_eq!(fake.calls(), (1, 2), "на том же соединении ключ не пробуем");
+
+        let (boot_tx, _boot_rx) = mpsc::unbounded_channel::<Symbol>();
+        resync_all(&mut states, &boot_tx, &key_rejected);
+        assert!(!key_rejected.load(Ordering::Relaxed), "новое соединение — снова ключ");
+        bootstrap_snapshot(btc(), fake.clone(), key_rejected.clone(), snap_tx).await;
+        assert_eq!(fake.calls(), (2, 2));
+    }
+
+    /// 429 — не отказ ключа: повтор полного стакана после паузы, без отката
+    /// на публичный снимок.
+    #[tokio::test(start_paused = true)]
+    async fn rate_limited_snapshot_retries_without_fallback() {
+        let fake = FakeRest::new(vec![Err(GatewayError::Rest {
+            exchange: EXCHANGE,
+            message: r#"HTTP 429: {"code":"429000","msg":"Too Many Requests"}"#.into(),
+            status: Some(429),
+        })]);
+        let key_rejected = Arc::new(AtomicBool::new(false));
+        let (snap_tx, mut snap_rx) = mpsc::channel::<SnapshotMsg>(4);
+
+        bootstrap_snapshot(btc(), fake.clone(), key_rejected.clone(), snap_tx).await;
+        let snap = snap_rx.try_recv().expect("снимок после повтора");
+        assert_eq!(snap.sequence, S0);
+        assert_eq!(fake.calls(), (2, 0), "повтор полным стаканом, без публичного");
+        assert!(!key_rejected.load(Ordering::Relaxed));
     }
 
     /// Переполненный буфер выбрасывает старейшие сообщения, а не новые:

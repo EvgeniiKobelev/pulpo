@@ -3,6 +3,7 @@ use base64::Engine;
 use gateway_core::*;
 use hmac::{Hmac, Mac};
 use reqwest::{Client, RequestBuilder};
+use serde::Deserialize;
 use sha2::Sha256;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,6 +14,22 @@ const EXCHANGE: ExchangeId = ExchangeId::Kucoin;
 /// проверено 14.12.2026: подпись с версией "2" и passphrase, зашифрованным
 /// HMAC, такой ключ принимает — полный стакан BTC-USDT вернул 200.
 const API_KEY_VERSION: &str = "2";
+
+/// Коды отказа по ключу (дока `docs-new/error-code/spot`, 16.12.2026): нет
+/// заголовка ключа, неверный KC-API-TIMESTAMP, ключа нет, неверный
+/// passphrase, подпись, IP не в белом списке, нет доступа.
+const AUTH_ERROR_CODES: [&str; 7] = [
+    "400001", "400002", "400003", "400004", "400005", "400006", "400007",
+];
+
+/// Тело ответа KuCoin с ошибкой: `{"code": "...", "msg": "..."}`.
+#[derive(Debug, Deserialize)]
+struct KucoinErrorBody {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    msg: Option<String>,
+}
 
 /// Ключ API: полный стакан (`/api/v3/market/orderbook/level2`) без подписи
 /// KuCoin не отдаёт. Debug не выводим — в полях секреты.
@@ -98,11 +115,7 @@ impl KucoinRest {
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
             let body = resp.text().await.unwrap_or_default();
-            return Err(GatewayError::Rest {
-                exchange: EXCHANGE,
-                message: format!("HTTP {status}: {body}"),
-                status: Some(status),
-            });
+            return Err(http_error(status, &body));
         }
 
         let wrapper: KucoinResponse<T> =
@@ -300,9 +313,58 @@ fn sign_request(
     )
 }
 
+/// Ошибка ответа не-2xx. Отказ по ключу (HTTP 401/403 или код из
+/// `AUTH_ERROR_CODES`) — `GatewayError::Auth` с кодом: шард стакана по нему
+/// откатывается на публичный снимок. 429, 5xx и прочее — `Rest` со статусом.
+fn http_error(status: u16, body: &str) -> GatewayError {
+    let parsed: Option<KucoinErrorBody> = serde_json::from_str(body).ok();
+    let code = parsed.as_ref().and_then(|b| b.code.as_deref());
+    let key_rejected =
+        matches!(status, 401 | 403) || code.is_some_and(|c| AUTH_ERROR_CODES.contains(&c));
+    if key_rejected {
+        let msg = parsed.as_ref().and_then(|b| b.msg.as_deref()).unwrap_or("");
+        return GatewayError::Auth {
+            exchange: EXCHANGE,
+            message: format!("code {}, HTTP {status}: {msg}", code.unwrap_or("-")),
+        };
+    }
+    GatewayError::Rest {
+        exchange: EXCHANGE,
+        message: format!("HTTP {status}: {body}"),
+        status: Some(status),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Отказ ключа — `Auth` с кодом: 401 с `400003` (ответ на фиктивный ключ,
+    /// вживую 16.12.2026) и `400006` (IP) при HTTP 400. 429 и 5xx — `Rest`.
+    #[test]
+    fn http_error_classifies_key_rejection() {
+        let seen = http_error(
+            401,
+            r#"{"code":"400003","msg":"The API key does not exist or site mismatch."}"#,
+        );
+        assert!(
+            matches!(&seen, GatewayError::Auth { message, .. } if message.starts_with("code 400003, HTTP 401")),
+            "{seen:?}"
+        );
+        let ip = http_error(
+            400,
+            r#"{"code":"400006","msg":"The requested ip address is not on the api whitelist"}"#,
+        );
+        assert!(matches!(ip, GatewayError::Auth { .. }));
+        assert!(matches!(
+            http_error(429, r#"{"code":"429000","msg":"Too Many Requests"}"#),
+            GatewayError::Rest { status: Some(429), .. }
+        ));
+        assert!(matches!(
+            http_error(502, "<html>Bad Gateway</html>"),
+            GatewayError::Rest { status: Some(502), .. }
+        ));
+    }
 
     /// Эталон посчитан openssl:
     /// `printf '%s' "$msg" | openssl dgst -sha256 -hmac test-secret -binary | base64`.
