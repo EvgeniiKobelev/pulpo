@@ -519,7 +519,7 @@ async fn handle_snapshot(
     state.bootstrap_in_flight = false;
 
     // Sохраняем prev book для diff'а (если был re-sync).
-    let prev_book = if state.book.ready {
+    let mut prev_book = if state.book.ready {
         // Не должно случаться, но если ready=true и пришёл snapshot — игнор.
         return;
     } else {
@@ -590,7 +590,7 @@ async fn handle_snapshot(
         // протухла — эмитим qty=0 по ранее отданным уровням, чтобы
         // density-engine снял зомби (purge один раз при достижении порога).
         if state.failed_bootstraps == PURGE_AFTER_FAILURES && prev_book.last_update_id > 0 {
-            let empty = LocalOrderBook::with_max_per_side(TOP_LEVELS);
+            let mut empty = LocalOrderBook::with_max_per_side(TOP_LEVELS);
             let (bids, asks) = empty.diff_against_prev(&prev_book, TOP_LEVELS);
             if !bids.is_empty() || !asks.is_empty() {
                 warn!(
@@ -608,6 +608,13 @@ async fn handle_snapshot(
                 };
                 let _ = out_tx.send(ob).await;
             }
+            // Потребитель книгу снял — книга гейтвея тоже пуста, но с прежним
+            // номером: следующий успешный снимок пойдёт веткой ресинка, и
+            // diff против пустой книги пришлёт её целиком. Иначе ресинк против
+            // прежней книги прислал бы только разницу, и неизменные уровни у
+            // потребителя так и не вернулись бы.
+            empty.last_update_id = prev_book.last_update_id;
+            prev_book = empty;
         }
         state.book = prev_book; // вернём prev (он не-ready)
         state.buffer.clear();
@@ -783,6 +790,59 @@ mod resync_tests {
         let book = &states[&sol()].book;
         assert!(book.ready);
         assert_eq!(book.last_update_id, 1006);
+    }
+
+    /// Зеркало потребителя: применяет все эмиты гейтвея как дифы.
+    fn drain_into(mirror: &mut LocalOrderBook, out_rx: &mut mpsc::Receiver<OrderBook>) {
+        while let Ok(ob) = out_rx.try_recv() {
+            mirror.apply_diff(
+                ob.bids.iter().map(|l| (l.price, l.qty)),
+                ob.asks.iter().map(|l| (l.price, l.qty)),
+                ob.sequence.unwrap_or(0),
+            );
+        }
+    }
+
+    /// Регрессия: после purge (три несшитых снимка подряд) потребитель снял
+    /// книгу, а гейтвей держал прежнюю, и успешный ресинк присылал только
+    /// разницу — неизменные уровни у потребителя не возвращались. После
+    /// purge и ресинка зеркало потребителя совпадает с книгой гейтвея, в
+    /// том числе когда книга на бирже не изменилась.
+    #[tokio::test]
+    async fn regression_resync_after_purge_restores_consumer_book() {
+        let mut states = HashMap::from([(sol(), SymbolState::new())]);
+        let (out_tx, mut out_rx) = mpsc::channel::<OrderBook>(64);
+        let mut mirror = LocalOrderBook::new();
+        handle_snapshot(snapshot(), &mut states, &out_tx).await;
+        drain_into(&mut mirror, &mut out_rx);
+        assert!(!mirror.asks.is_empty());
+
+        states.get_mut(&sol()).expect("symbol state").book.ready = false;
+        for _ in 0..PURGE_AFTER_FAILURES {
+            let st = states.get_mut(&sol()).expect("symbol state");
+            st.buffer.push_back(diff(996, 1003));
+            st.buffer.push_back(diff(1008, 1010));
+            handle_snapshot(snapshot(), &mut states, &out_tx).await;
+        }
+        drain_into(&mut mirror, &mut out_rx);
+        assert!(
+            mirror.bids.is_empty() && mirror.asks.is_empty(),
+            "purge снял книгу у потребителя"
+        );
+
+        let same_book = SnapshotMsg {
+            last_update_id: 2000,
+            ..snapshot()
+        };
+        handle_snapshot(same_book, &mut states, &out_tx).await;
+        drain_into(&mut mirror, &mut out_rx);
+        let book = &states[&sol()].book;
+        assert!(book.ready);
+        assert_eq!(
+            (&mirror.bids, &mirror.asks),
+            (&book.bids, &book.asks),
+            "зеркало потребителя после purge и ресинка = книга гейтвея"
+        );
     }
 
     #[tokio::test]
