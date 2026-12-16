@@ -245,33 +245,36 @@ impl GateWsTradeResult {
     }
 }
 
+/// Сообщение канала `spot.obu` (Order Book V2), поток `ob.{pair}.{level}`.
+///
+/// Первое сообщение после подписки — полный снимок (`full: true`, без `U`),
+/// дальше дельты `U..=u` без поля `full`. Пустая дельта (без `b`/`a`) только
+/// двигает `u` — её нужно учитывать для непрерывности `U == u_prev + 1`.
+/// `amount == "0"` — удаление уровня.
 #[derive(Debug, Deserialize)]
-pub struct GateWsOrderBookResult {
+pub struct GateWsObuResult {
     #[serde(default)]
     pub t: Option<u64>,
-    #[serde(default, rename = "lastUpdateId")]
-    pub last_update_id: Option<u64>,
     #[serde(default)]
-    pub s: Option<String>,
-    pub asks: Vec<Vec<String>>,
-    pub bids: Vec<Vec<String>>,
+    pub full: Option<bool>,
+    pub s: String,
+    #[serde(default, rename = "U")]
+    pub first: Option<u64>,
+    pub u: u64,
+    #[serde(default)]
+    pub b: Vec<Vec<String>>,
+    #[serde(default)]
+    pub a: Vec<Vec<String>>,
 }
 
-impl GateWsOrderBookResult {
-    pub fn into_orderbook(self, fallback_symbol: Symbol) -> OrderBook {
-        let symbol = self
-            .s
-            .as_deref()
-            .map(gate_pair_to_unified)
-            .unwrap_or(fallback_symbol);
-        OrderBook {
-            exchange: ExchangeId::Gate,
-            symbol,
-            bids: parse_levels(&self.bids),
-            asks: parse_levels(&self.asks),
-            timestamp_ms: self.t.unwrap_or(0),
-            sequence: self.last_update_id,
-        }
+impl GateWsObuResult {
+    pub fn is_full(&self) -> bool {
+        self.full == Some(true)
+    }
+
+    /// Символ из имени потока `ob.{pair}.{level}`.
+    pub fn symbol(&self) -> Option<Symbol> {
+        obu_stream_pair(&self.s).map(gate_pair_to_unified)
     }
 }
 
@@ -365,6 +368,19 @@ pub fn gate_pair_to_unified(pair: &str) -> Symbol {
         Some((base, quote)) => Symbol::new(base, quote),
         None => Symbol::new(pair, ""),
     }
+}
+
+/// Имя потока `spot.obu` для пары: `BTC_USDT`, 400 → `ob.BTC_USDT.400`.
+pub fn obu_stream(pair: &str, level: usize) -> String {
+    format!("ob.{pair}.{level}")
+}
+
+/// Пара из имени потока `spot.obu`: `ob.BTC_USDT.400` → `BTC_USDT`.
+pub fn obu_stream_pair(stream: &str) -> Option<&str> {
+    stream
+        .strip_prefix("ob.")?
+        .rsplit_once('.')
+        .map(|(pair, _level)| pair)
 }
 
 /// Map a unified Interval to the Gate.io REST candlestick interval string.
@@ -625,26 +641,52 @@ mod tests {
         assert_eq!(trade.timestamp_ms, 1606292218213);
     }
 
+    /// Кадры `spot.obu` сняты вживую 16.12.2026: у полного снимка нет `U`,
+    /// у пустой дельты нет `b`/`a`.
     #[test]
-    fn test_ws_orderbook_conversion() {
-        let raw = GateWsOrderBookResult {
-            t: Some(1700000000000),
-            last_update_id: Some(48791820),
-            s: Some("BTC_USDT".into()),
-            asks: vec![vec!["50001.00".into(), "2.0".into()]],
-            bids: vec![vec!["50000.00".into(), "1.0".into()]],
-        };
+    fn test_ws_obu_parse() {
+        let full: GateWsObuResult = serde_json::from_str(
+            r#"{"t":1797420784185,"full":true,"s":"ob.BTC_USDT.400","u":42933572197,
+                "b":[["43976.8","0.031377"],["43973.9","0.022762"]],"a":[["43977","0.5"]]}"#,
+        )
+        .unwrap();
+        assert!(full.is_full());
+        assert_eq!(full.first, None);
+        assert_eq!(full.u, 42933572197);
+        assert_eq!(full.t, Some(1797420784185));
+        assert_eq!(full.symbol(), Some(Symbol::new("BTC", "USDT")));
+        let bids = parse_levels(&full.b);
+        assert_eq!(bids.len(), 2);
+        assert_eq!(bids[0].price, dec!(43976.8));
+        assert_eq!(bids[0].qty, dec!(0.031377));
 
-        let ob = raw.into_orderbook(Symbol::new("BTC", "USDT"));
-        assert_eq!(ob.exchange, ExchangeId::Gate);
-        assert_eq!(ob.symbol.base, "BTC");
-        assert_eq!(ob.symbol.quote, "USDT");
-        assert_eq!(ob.bids.len(), 1);
-        assert_eq!(ob.asks.len(), 1);
-        assert_eq!(ob.bids[0].price, dec!(50000.00));
-        assert_eq!(ob.asks[0].price, dec!(50001.00));
-        assert_eq!(ob.sequence, Some(48791820));
-        assert_eq!(ob.timestamp_ms, 1700000000000);
+        let delta: GateWsObuResult = serde_json::from_str(
+            r#"{"t":1797420784288,"s":"ob.BTC_USDT.400","u":42933572225,"U":42933572198,
+                "a":[["44032.2","0.022766"],["44030.3","0"]]}"#,
+        )
+        .unwrap();
+        assert!(!delta.is_full());
+        assert_eq!(delta.first, Some(42933572198));
+        assert!(delta.b.is_empty());
+        let asks = parse_levels(&delta.a);
+        assert_eq!(asks[1].price, dec!(44030.3));
+        assert!(asks[1].qty.is_zero());
+
+        let empty: GateWsObuResult = serde_json::from_str(
+            r#"{"t":1797420789535,"s":"ob.CL3L_USDT.400","u":46483625,"U":46483625}"#,
+        )
+        .unwrap();
+        assert!(!empty.is_full());
+        assert!(empty.b.is_empty() && empty.a.is_empty());
+        assert_eq!(empty.symbol(), Some(Symbol::new("CL3L", "USDT")));
+    }
+
+    #[test]
+    fn test_obu_stream_name() {
+        assert_eq!(obu_stream("BTC_USDT", 400), "ob.BTC_USDT.400");
+        assert_eq!(obu_stream_pair("ob.BTC_USDT.400"), Some("BTC_USDT"));
+        assert_eq!(obu_stream_pair("BTC_USDT"), None);
+        assert_eq!(obu_stream_pair("ob.BTC_USDT"), None);
     }
 
     #[test]

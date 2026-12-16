@@ -550,7 +550,7 @@ async fn handle_snapshot(
     };
     state.bootstrap_in_flight = false;
 
-    let prev_book = if state.book.ready {
+    let mut prev_book = if state.book.ready {
         return;
     } else {
         std::mem::take(&mut state.book)
@@ -616,7 +616,7 @@ async fn handle_snapshot(
         // следующего успешного re-sync). Покрываем только пересечение
         // момента — purge один раз при достижении порога.
         if state.failed_bootstraps == PURGE_AFTER_FAILURES && prev_book.last_update_id > 0 {
-            let empty = LocalOrderBook::with_max_per_side(TOP_LEVELS);
+            let mut empty = LocalOrderBook::with_max_per_side(TOP_LEVELS);
             let (bids, asks) = empty.diff_against_prev(&prev_book, TOP_LEVELS);
             if !bids.is_empty() || !asks.is_empty() {
                 warn!(
@@ -634,6 +634,13 @@ async fn handle_snapshot(
                 };
                 let _ = out_tx.send(ob).await;
             }
+            // Потребитель книгу снял — книга гейтвея тоже пуста, но с прежним
+            // номером: следующий успешный снимок пойдёт веткой ресинка, и
+            // diff против пустой книги пришлёт её целиком. Иначе ресинк против
+            // прежней книги прислал бы только разницу, и неизменные уровни у
+            // потребителя так и не вернулись бы.
+            empty.last_update_id = prev_book.last_update_id;
+            prev_book = empty;
         }
         state.book = prev_book;
         state.buffer.clear();
@@ -892,6 +899,75 @@ mod resync_tests {
         assert!(
             out_rx.try_recv().is_err(),
             "failed bootstrap emits no diff — downstream keeps the zombie qty"
+        );
+    }
+
+    /// Зеркало потребителя: применяет все эмиты гейтвея как дифы.
+    fn drain_into(mirror: &mut LocalOrderBook, out_rx: &mut mpsc::Receiver<OrderBook>) {
+        while let Ok(ob) = out_rx.try_recv() {
+            mirror.apply_diff(
+                ob.bids.iter().map(|l| (l.price, l.qty)),
+                ob.asks.iter().map(|l| (l.price, l.qty)),
+                ob.sequence.unwrap_or(0),
+            );
+        }
+    }
+
+    /// Регрессия: после purge (три несшитых снимка подряд) потребитель снял
+    /// книгу, а гейтвей держал прежнюю, и успешный ресинк присылал только
+    /// разницу — неизменные уровни у потребителя не возвращались. После
+    /// purge и ресинка зеркало потребителя совпадает с книгой гейтвея, в
+    /// том числе когда книга на бирже не изменилась.
+    #[tokio::test]
+    async fn regression_resync_after_purge_restores_consumer_book() {
+        let same_book = |last_update_id| SnapshotMsg {
+            symbol: ston(),
+            last_update_id,
+            bids: vec![(dec!(1.7593), dec!(372.7))],
+            asks: vec![(dec!(1.7594), dec!(514.1)), (dec!(1.7650), dec!(459812.7))],
+        };
+        let mut states = HashMap::from([(ston(), SymbolState::new())]);
+        let (out_tx, mut out_rx) = mpsc::channel::<OrderBook>(64);
+        let mut mirror = LocalOrderBook::new();
+        handle_snapshot(same_book(1000), &mut states, &out_tx).await;
+        drain_into(&mut mirror, &mut out_rx);
+        assert!(!mirror.asks.is_empty());
+
+        states.get_mut(&ston()).expect("symbol state").book.ready = false;
+        for _ in 0..PURGE_AFTER_FAILURES {
+            let st = states.get_mut(&ston()).expect("symbol state");
+            st.buffer.push_back(BufferedDiff {
+                first_update_id: 1000,
+                last_update_id: 1005,
+                prev_update_id: 999,
+                bids: vec![],
+                asks: vec![],
+                event_time: 1,
+            });
+            st.buffer.push_back(BufferedDiff {
+                first_update_id: 9000,
+                last_update_id: 9005,
+                prev_update_id: 9999, // chain broken
+                bids: vec![],
+                asks: vec![],
+                event_time: 2,
+            });
+            handle_snapshot(same_book(1000), &mut states, &out_tx).await;
+        }
+        drain_into(&mut mirror, &mut out_rx);
+        assert!(
+            mirror.bids.is_empty() && mirror.asks.is_empty(),
+            "purge снял книгу у потребителя"
+        );
+
+        handle_snapshot(same_book(2000), &mut states, &out_tx).await;
+        drain_into(&mut mirror, &mut out_rx);
+        let book = &states[&ston()].book;
+        assert!(book.ready);
+        assert_eq!(
+            (&mirror.bids, &mirror.asks),
+            (&book.bids, &book.asks),
+            "зеркало потребителя после purge и ресинка = книга гейтвея"
         );
     }
 

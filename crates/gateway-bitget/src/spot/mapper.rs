@@ -32,13 +32,39 @@ pub struct BitgetSymbolRaw {
     pub status: String,
     #[serde(rename = "minTradeUSDT")]
     pub min_trade_usdt: String,
+    /// `"yes"` у токенизированных акций (V3-only) и у нескольких обычных
+    /// живых пар — см. `is_v3_only_stock`.
+    #[serde(default, rename = "areaSymbol")]
+    pub area_symbol: Option<String>,
+}
+
+/// Токенизированная акция Bitget, доступная только через V3 API: по WS v2
+/// `books` молчит, REST v2 отвечает `40502 Please upgrade to access the V3
+/// API`. Отдельного поля для этого в `/api/v2/spot/public/symbols` нет:
+/// сверка 16.12.2026 — из 3099 пар с `areaSymbol = "yes"` 3090 акций с базой
+/// «строчная `r` + тикер» (`rCVCO`, `rSPY`, `rNVDA`); у остальных 9 базы
+/// другие (`PI`, `SOPH`, `preOPAI`, `USDGO`, `USDT`, `USDC`), и USDT-пары
+/// из них (PI, SOPH, PREOPAI, USDGO) по REST v2 отдают стакан. Без `"yes"`
+/// баз вида `r` + тикер нет. Ошибка правила безопасна: незнакомая V3-only
+/// пара останется `Trading` (молчащая подписка), живая — не пропадёт.
+fn is_v3_only_stock(raw: &BitgetSymbolRaw) -> bool {
+    let mut base = raw.base_coin.chars();
+    raw.area_symbol.as_deref() == Some("yes")
+        && base.next() == Some('r')
+        && base.next().is_some_and(|c| c.is_ascii_uppercase())
 }
 
 pub fn symbols_to_exchange_info(symbols: Vec<BitgetSymbolRaw>) -> ExchangeInfo {
     let list = symbols
         .into_iter()
         .map(|raw| {
-            let status = bitget_status_to_unified(&raw.status);
+            // V3-only акцию гейтвей на V2 не обслуживает: торгуемой не
+            // считаем, иначе потребители подписывают тысячи молчащих книг.
+            let status = if is_v3_only_stock(&raw) {
+                SymbolStatus::Unknown
+            } else {
+                bitget_status_to_unified(&raw.status)
+            };
             let base_precision: u8 = raw.quantity_precision.parse().unwrap_or(0);
             let quote_precision: u8 = raw.price_precision.parse().unwrap_or(0);
             let min_notional = Decimal::from_str(&raw.min_trade_usdt).ok();
@@ -660,6 +686,7 @@ mod tests {
                 quantity_precision: "6".to_string(),
                 status: "online".to_string(),
                 min_trade_usdt: "1".to_string(),
+                area_symbol: None,
             },
             BitgetSymbolRaw {
                 symbol: "ETHUSDT".to_string(),
@@ -669,6 +696,7 @@ mod tests {
                 quantity_precision: "4".to_string(),
                 status: "halt".to_string(),
                 min_trade_usdt: "5".to_string(),
+                area_symbol: None,
             },
         ];
 
@@ -688,5 +716,54 @@ mod tests {
 
         let eth = &info.symbols[1];
         assert_eq!(eth.status, SymbolStatus::Halted);
+    }
+
+    /// Регрессия: токенизированные акции (`areaSymbol = "yes"`, база
+    /// `r` + тикер; только V3 API: WS v2 молчит, REST v2 — `40502`) считались
+    /// `Trading` — коллектор подписывал 3579 книг, жили 489. Первое правило
+    /// «весь `yes` не торгуется» сняло и живые V2-пары `yes` (PI, SOPH,
+    /// PREOPAI, USDGO), нужные density. Кадры — `/api/v2/spot/public/symbols`
+    /// 16.12.2026, кроме последнего.
+    #[test]
+    fn test_v3_only_stocks_are_not_trading() {
+        let raw: Vec<BitgetSymbolRaw> = serde_json::from_str(
+            r#"[
+                {"symbol":"PIUSDT","baseCoin":"PI","quoteCoin":"USDT","pricePrecision":"6","quantityPrecision":"2","status":"online","minTradeUSDT":"1","areaSymbol":"yes"},
+                {"symbol":"SOPHUSDT","baseCoin":"SOPH","quoteCoin":"USDT","pricePrecision":"6","quantityPrecision":"2","status":"online","minTradeUSDT":"1","areaSymbol":"yes"},
+                {"symbol":"PREOPAIUSDT","baseCoin":"preOPAI","quoteCoin":"USDT","pricePrecision":"2","quantityPrecision":"4","status":"online","minTradeUSDT":"1","areaSymbol":"yes"},
+                {"symbol":"USDGOUSDT","baseCoin":"USDGO","quoteCoin":"USDT","pricePrecision":"4","quantityPrecision":"4","status":"online","minTradeUSDT":"1","areaSymbol":"yes"},
+                {"symbol":"RCVCOUSDT","baseCoin":"rCVCO","quoteCoin":"USDT","pricePrecision":"2","quantityPrecision":"4","status":"online","minTradeUSDT":"10","areaSymbol":"yes"},
+                {"symbol":"RSPYUSDT","baseCoin":"rSPY","quoteCoin":"USDT","pricePrecision":"2","quantityPrecision":"4","status":"online","minTradeUSDT":"10","areaSymbol":"yes"},
+                {"symbol":"RNVDAUSDT","baseCoin":"rNVDA","quoteCoin":"USDT","pricePrecision":"2","quantityPrecision":"4","status":"online","minTradeUSDT":"10","areaSymbol":"yes"},
+                {"symbol":"TRXUSDT","baseCoin":"TRX","quoteCoin":"USDT","pricePrecision":"5","quantityPrecision":"4","status":"online","minTradeUSDT":"1","areaSymbol":"no"},
+                {"symbol":"OLDUSDT","baseCoin":"OLD","quoteCoin":"USDT","pricePrecision":"5","quantityPrecision":"4","status":"online","minTradeUSDT":"1"},
+                {"symbol":"RETHUSDT","baseCoin":"rETH","quoteCoin":"USDT","pricePrecision":"2","quantityPrecision":"4","status":"online","minTradeUSDT":"1","areaSymbol":"no"}
+            ]"#,
+        )
+        .unwrap();
+        let info = symbols_to_exchange_info(raw);
+        let status: Vec<(&str, SymbolStatus)> = info
+            .symbols
+            .iter()
+            .map(|s| (s.raw_symbol.as_str(), s.status))
+            .collect();
+        use SymbolStatus::{Trading, Unknown};
+        assert_eq!(
+            status,
+            vec![
+                ("PIUSDT", Trading),
+                ("SOPHUSDT", Trading),
+                ("PREOPAIUSDT", Trading),
+                ("USDGOUSDT", Trading),
+                ("RCVCOUSDT", Unknown),
+                ("RSPYUSDT", Unknown),
+                ("RNVDAUSDT", Unknown),
+                ("TRXUSDT", Trading),
+                ("OLDUSDT", Trading),
+                // Подставной кадр (такой пары нет): база вида `r` + тикер без
+                // `areaSymbol = "yes"` торгуется.
+                ("RETHUSDT", Trading),
+            ]
+        );
     }
 }

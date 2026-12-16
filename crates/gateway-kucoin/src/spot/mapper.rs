@@ -72,8 +72,17 @@ pub fn symbols_to_exchange_info(symbols: Vec<KucoinSymbolRaw>) -> ExchangeInfo {
                 .as_deref()
                 .and_then(|s| Decimal::from_str(s).ok());
 
+            // Пара — из `symbol`, а не из `baseCurrency`/`quoteCurrency`: в
+            // v1 у части пар база — отображаемое имя (`币安人生` при
+            // `BNRENSHENG-USDT`, `USDe` при `USDE-USDT`), и топик WS с ним
+            // KuCoin отвергает целиком или молчит (вживую 16.12.2026).
+            let symbol = match raw.symbol.split_once('-') {
+                Some((base, quote)) => Symbol::new(base, quote),
+                None => Symbol::new(&raw.base_currency, &raw.quote_currency),
+            };
+
             SymbolInfo {
-                symbol: Symbol::new(&raw.base_currency, &raw.quote_currency),
+                symbol,
                 raw_symbol: raw.symbol,
                 status,
                 base_precision,
@@ -346,26 +355,52 @@ impl KucoinWsTradeData {
     }
 }
 
-/// WS orderbook depth data
+/// Сообщение `/market/level2` (subject `trade.l2update`): изменения уровней
+/// по всей глубине, `[price, size, sequence]`, `size == "0"` — удаление.
+/// Непрерывность: `sequenceStart` = `sequenceEnd` прошлого сообщения + 1;
+/// изменения обеих сторон делят одну нумерацию.
 #[derive(Debug, Deserialize)]
-pub struct KucoinWsDepthData {
-    pub asks: Vec<Vec<String>>,
-    pub bids: Vec<Vec<String>>,
+#[serde(rename_all = "camelCase")]
+pub struct KucoinWsL2Update {
+    pub symbol: String,
+    pub sequence_start: u64,
+    pub sequence_end: u64,
     #[serde(default)]
-    pub timestamp: Option<u64>,
+    pub time: Option<u64>,
+    pub changes: KucoinWsL2Changes,
 }
 
-impl KucoinWsDepthData {
-    pub fn into_orderbook(self, symbol: Symbol) -> OrderBook {
-        OrderBook {
-            exchange: ExchangeId::Kucoin,
-            symbol,
-            bids: parse_levels(&self.bids),
-            asks: parse_levels(&self.asks),
-            timestamp_ms: self.timestamp.unwrap_or(0),
-            sequence: None,
-        }
-    }
+#[derive(Debug, Deserialize)]
+pub struct KucoinWsL2Changes {
+    #[serde(default)]
+    pub asks: Vec<Vec<String>>,
+    #[serde(default)]
+    pub bids: Vec<Vec<String>>,
+}
+
+/// Изменение уровня из `/market/level2`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct L2Change {
+    pub price: Decimal,
+    /// Новый объём уровня; ноль — удаление.
+    pub size: Decimal,
+    pub sequence: u64,
+}
+
+/// Разбор `[price, size, sequence]`; битые строки пропускаются.
+pub fn parse_l2_changes(raw: &[Vec<String>]) -> Vec<L2Change> {
+    raw.iter()
+        .filter_map(|entry| {
+            let [price, size, sequence, ..] = entry.as_slice() else {
+                return None;
+            };
+            Some(L2Change {
+                price: Decimal::from_str(price).ok()?,
+                size: Decimal::from_str(size).ok()?,
+                sequence: sequence.parse().ok()?,
+            })
+        })
+        .collect()
 }
 
 /// WS candle data
@@ -660,21 +695,33 @@ mod tests {
         assert_eq!(trade.timestamp_ms, 1545913818099);
     }
 
+    /// Кадр `/market/level2` снят вживую 16.12.2026: `sequenceStart/End`
+    /// числом, `sequence` изменения строкой, стороны перемешаны по номерам.
     #[test]
-    fn test_ws_depth_conversion() {
-        let raw = KucoinWsDepthData {
-            asks: vec![vec!["50001.00".into(), "2.0".into()]],
-            bids: vec![vec!["50000.00".into(), "1.0".into()]],
-            timestamp: Some(1700000000000),
-        };
-
-        let ob = raw.into_orderbook(Symbol::new("BTC", "USDT"));
-        assert_eq!(ob.exchange, ExchangeId::Kucoin);
-        assert_eq!(ob.bids.len(), 1);
-        assert_eq!(ob.asks.len(), 1);
-        assert_eq!(ob.bids[0].price, dec!(50000.00));
-        assert_eq!(ob.asks[0].price, dec!(50001.00));
-        assert_eq!(ob.timestamp_ms, 1700000000000);
+    fn test_ws_l2_update_parse() {
+        let raw: KucoinWsL2Update = serde_json::from_str(
+            r#"{"changes":{"asks":[["1377.77","1.4533999","25110523277"],["1377.89","5.5183625","25110523279"]],
+                "bids":[["1377.2","2.9067999","25110523278"],["1377.32","0","25110523280"]]},
+                "sequenceEnd":25110523280,"sequenceStart":25110523277,"symbol":"ETH-USDT","time":1797420784088}"#,
+        )
+        .unwrap();
+        assert_eq!(raw.symbol, "ETH-USDT");
+        assert_eq!(raw.sequence_start, 25110523277);
+        assert_eq!(raw.sequence_end, 25110523280);
+        assert_eq!(raw.time, Some(1797420784088));
+        let asks = parse_l2_changes(&raw.changes.asks);
+        assert_eq!(
+            asks[1],
+            L2Change {
+                price: dec!(1377.89),
+                size: dec!(5.5183625),
+                sequence: 25110523279,
+            }
+        );
+        let bids = parse_l2_changes(&raw.changes.bids);
+        assert!(bids[1].size.is_zero());
+        assert_eq!(bids[1].sequence, 25110523280);
+        assert!(parse_l2_changes(&[vec!["1".into(), "2".into()]]).is_empty());
     }
 
     #[test]
@@ -738,6 +785,32 @@ mod tests {
         let levels = parse_levels(&raw);
         assert_eq!(levels.len(), 1);
         assert_eq!(levels[0].price, dec!(50.00));
+    }
+
+    /// Регрессия: символ строился из `baseCurrency`, а в v1 у трёх пар она
+    /// иероглифами (`币安人生`, `牛来`, `龙虾`): топик
+    /// `/market/level2:…,币安人生-USDT,…` KuCoin отвергает целиком, и в
+    /// коллекторе молчал батч из 200 книг. `USDe` при `USDE-USDT` — топик
+    /// принят, но пара молчит. Строки — `GET /api/v1/symbols` 16.12.2026.
+    #[test]
+    fn test_symbol_from_raw_symbol_not_display_base() {
+        let raw: Vec<KucoinSymbolRaw> = serde_json::from_str(
+            r#"[
+                {"symbol":"BNRENSHENG-USDT","name":"币安人生-USDT","baseCurrency":"币安人生","quoteCurrency":"USDT","baseMinSize":"1","quoteMinSize":"0.1","baseIncrement":"0.1","quoteIncrement":"0.00001","priceIncrement":"0.00001","enableTrading":true},
+                {"symbol":"USDE-USDT","name":"USDE-USDT","baseCurrency":"USDe","quoteCurrency":"USDT","baseMinSize":"0.1","quoteMinSize":"0.1","baseIncrement":"0.01","quoteIncrement":"0.0001","priceIncrement":"0.0001","enableTrading":true}
+            ]"#,
+        )
+        .unwrap();
+        let info = symbols_to_exchange_info(raw);
+        assert_eq!(info.symbols[0].symbol, Symbol::new("BNRENSHENG", "USDT"));
+        assert_eq!(info.symbols[1].symbol, Symbol::new("USDE", "USDT"));
+        for s in &info.symbols {
+            assert_eq!(
+                unified_to_kucoin(&s.symbol),
+                s.raw_symbol,
+                "топик — по имени биржи"
+            );
+        }
     }
 
     #[test]
