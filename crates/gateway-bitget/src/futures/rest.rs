@@ -114,13 +114,7 @@ impl BitgetFuturesRest {
             limit
         );
         let result: Vec<Vec<String>> = self.fetch(&url).await?;
-        let sym = symbol.clone();
-        let mut candles: Vec<Candle> = result
-            .iter()
-            .filter_map(|row| parse_kline_row(row, sym.clone()))
-            .collect();
-        candles.reverse(); // Bitget returns newest first
-        Ok(candles)
+        Ok(parse_kline_rows(&result, symbol))
     }
 
     /// GET /api/v2/mix/market/ticker?productType=USDT-FUTURES&symbol={}

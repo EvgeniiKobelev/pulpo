@@ -5,8 +5,8 @@ use std::str::FromStr;
 
 // Re-use spot helpers
 pub use crate::spot::mapper::{
-    bitget_status_to_unified, bitget_symbol_to_unified, interval_to_bitget_rest,
-    interval_to_bitget_ws, unified_to_bitget, BitgetResponse,
+    bitget_status_to_unified, bitget_symbol_to_unified, interval_to_bitget_ws, unified_to_bitget,
+    BitgetResponse,
 };
 
 // ---------------------------------------------------------------------------
@@ -234,6 +234,14 @@ impl BitgetOpenInterestData {
 // Klines (GET /api/v2/mix/market/candles)
 // ---------------------------------------------------------------------------
 
+/// Свечи из ответа `candles` в порядке ответа: v2 mix отдаёт их от старых к
+/// новым (сверено 16.12.2026), разворачивать не нужно.
+pub fn parse_kline_rows(rows: &[Vec<String>], symbol: &Symbol) -> Vec<Candle> {
+    rows.iter()
+        .filter_map(|row| parse_kline_row(row, symbol.clone()))
+        .collect()
+}
+
 /// Parse a single Bitget futures kline row into a Candle.
 ///
 /// Row format: [ts, open, high, low, close, baseVol, quoteVol, usdtVol]
@@ -420,6 +428,22 @@ fn parse_levels(raw: &[[serde_json::Value; 2]]) -> Vec<Level> {
         .collect()
 }
 
+/// Map a unified Interval to the Bitget v2 mix REST interval string.
+pub fn interval_to_bitget_rest(interval: Interval) -> &'static str {
+    match interval {
+        Interval::S1 => "1min", // S1 unsupported, fallback to 1min
+        Interval::M1 => "1min",
+        Interval::M3 => "3min",
+        Interval::M5 => "5min",
+        Interval::M15 => "15min",
+        Interval::M30 => "30min",
+        Interval::H1 => "1h",
+        Interval::H4 => "4h",
+        Interval::D1 => "1day",
+        Interval::W1 => "1week",
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -428,6 +452,37 @@ fn parse_levels(raw: &[[serde_json::Value; 2]]) -> Vec<Level> {
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
+
+    #[test]
+    fn test_interval_to_bitget_rest() {
+        assert_eq!(interval_to_bitget_rest(Interval::S1), "1min");
+        assert_eq!(interval_to_bitget_rest(Interval::M1), "1min");
+        assert_eq!(interval_to_bitget_rest(Interval::M3), "3min");
+        assert_eq!(interval_to_bitget_rest(Interval::M5), "5min");
+        assert_eq!(interval_to_bitget_rest(Interval::M15), "15min");
+        assert_eq!(interval_to_bitget_rest(Interval::M30), "30min");
+        assert_eq!(interval_to_bitget_rest(Interval::H1), "1h");
+        assert_eq!(interval_to_bitget_rest(Interval::H4), "4h");
+        assert_eq!(interval_to_bitget_rest(Interval::D1), "1day");
+        assert_eq!(interval_to_bitget_rest(Interval::W1), "1week");
+    }
+
+    /// Регрессия: `candles()` разворачивал ответ («Bitget returns newest
+    /// first») и отдавал свечи от новых к старым. v2 mix отдаёт их по
+    /// возрастанию — кадр `/api/v2/mix/market/candles` BTCUSDT 1m 16.12.2026.
+    #[test]
+    fn test_kline_rows_keep_ascending_order() {
+        let rows: Vec<Vec<String>> = serde_json::from_str(
+            r#"[["1797446640000","42937.7","43022.4","42933.7","42990.1","56.73","2438435.1157"],
+                ["1797446700000","42990.1","43046","42968.8","43041.2","32.6956","1406016.3092"],
+                ["1797446760000","43041.2","43124.9","43039.4","43075.7","123.3365","5313779.86975"]]"#,
+        )
+        .unwrap();
+        let candles = parse_kline_rows(&rows, &Symbol::new("BTC", "USDT"));
+        let times: Vec<u64> = candles.iter().map(|c| c.open_time_ms).collect();
+        assert_eq!(times, vec![1797446640000, 1797446700000, 1797446760000]);
+        assert_eq!(candles[2].close, dec!(43075.7));
+    }
 
     #[test]
     fn test_contracts_to_exchange_info() {
