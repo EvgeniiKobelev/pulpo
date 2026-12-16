@@ -57,7 +57,8 @@ impl GateFuturesRest {
     /// GET /futures/usdt/order_book?contract={}&limit={}&with_id=true
     pub async fn orderbook(&self, symbol: &Symbol, depth: u16) -> Result<OrderBook> {
         let contract = unified_to_gate(symbol);
-        let depth = depth.min(50);
+        // Потолок Gate: limit > 300 → 400 TOO_BIG (вживую 16.12.2026).
+        let depth = depth.min(300);
         let url = format!(
             "{}/futures/usdt/order_book?contract={}&limit={}&with_id=true",
             self.base_url, contract, depth

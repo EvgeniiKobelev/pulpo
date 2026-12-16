@@ -60,7 +60,8 @@ impl GateRest {
     /// GET /spot/order_book?currency_pair={}&limit={}
     pub async fn orderbook(&self, symbol: &Symbol, depth: u16) -> Result<OrderBook> {
         let pair = unified_to_gate(symbol);
-        let depth = depth.min(50);
+        // Потолок Gate: limit > 1000 → 400 INVALID_PARAM_VALUE (вживую 16.12.2026).
+        let depth = depth.min(1000);
         let url = format!(
             "{}/spot/order_book?currency_pair={}&limit={}&with_id=true",
             self.base_url, pair, depth
