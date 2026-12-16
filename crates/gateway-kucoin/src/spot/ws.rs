@@ -441,6 +441,8 @@ impl SymbolState {
 /// Результат REST-снимка, доставленный шарду.
 struct SnapshotMsg {
     symbol: Symbol,
+    /// Поколение WS-соединения, в котором снимок запрошен.
+    epoch: u64,
     sequence: u64,
     time: u64,
     bids: Vec<(Decimal, Decimal)>,
@@ -506,6 +508,9 @@ async fn maintain_l2(
     // Ключ отвергнут на текущем WS-соединении — снимки публичные; сбрасывает
     // `welcome` (в том числе плановое переподключение раз в 24 ч).
     let key_rejected = Arc::new(AtomicBool::new(false));
+    // Поколение WS-соединения: растёт на каждом `welcome`. Снимок,
+    // запрошенный в прошлом поколении, не знает пропущенного за обрыв.
+    let mut epoch: u64 = 0;
     let (snap_tx, mut snap_rx) = mpsc::channel::<SnapshotMsg>(256);
     let (boot_tx, mut boot_rx) = mpsc::unbounded_channel::<Symbol>();
 
@@ -522,11 +527,17 @@ async fn maintain_l2(
             }
 
             Some(snap) = snap_rx.recv() => {
-                handle_snapshot(snap, &mut states, &out_tx).await;
+                handle_snapshot(snap, &mut states, &out_tx, epoch).await;
             }
 
             Some(symbol) = boot_rx.recv() => {
-                spawn_bootstrap(symbol, source.clone(), key_rejected.clone(), snap_tx.clone());
+                spawn_bootstrap(
+                    symbol,
+                    source.clone(),
+                    key_rejected.clone(),
+                    epoch,
+                    snap_tx.clone(),
+                );
             }
 
             msg = rx.recv() => {
@@ -535,6 +546,7 @@ async fn maintain_l2(
                     return;
                 };
                 if msg.msg_type == "welcome" {
+                    epoch += 1;
                     resync_all(&mut states, &boot_tx, &key_rejected);
                     continue;
                 }
@@ -572,7 +584,9 @@ fn request_snapshot(
 /// WS (пере)подключился: сообщения, пропущенные без связи, не придут, а
 /// тихая книга может не прислать нового и через минуту — все книги
 /// соединения пересинхронизируются REST-снимком сразу (эмит — diff против
-/// прежней книги). Отвергнутый на прошлом соединении ключ пробуем снова.
+/// прежней книги). Перезапрос — и книгам с бутстрапом в полёте: снимок,
+/// запрошенный до обрыва, отбросит `handle_snapshot` по поколению
+/// соединения. Отвергнутый на прошлом соединении ключ пробуем снова.
 fn resync_all(
     states: &mut HashMap<Symbol, SymbolState>,
     boot_tx: &mpsc::UnboundedSender<Symbol>,
@@ -587,6 +601,7 @@ fn resync_all(
             state.resync_count += 1;
             resynced += 1;
         }
+        state.bootstrap_in_flight = false;
         request_snapshot(state, symbol, boot_tx);
     }
     if resynced > 0 {
@@ -653,10 +668,23 @@ async fn handle_snapshot(
     snap: SnapshotMsg,
     states: &mut HashMap<Symbol, SymbolState>,
     out_tx: &mpsc::Sender<OrderBook>,
+    epoch: u64,
 ) {
     let Some(state) = states.get_mut(&snap.symbol) else {
         return;
     };
+    // Снимок прошлого соединения: пропущенного за обрыв в нём может не быть,
+    // а дельты, с которыми его сшивать, остались в старом соединении. Для
+    // нового `resync_all` уже запросил свой — флаг полёта не трогаем.
+    if snap.epoch != epoch {
+        debug!(
+            symbol = %snap.symbol,
+            snap_epoch = snap.epoch,
+            epoch,
+            "KuCoin Spot: snapshot from previous WS connection dropped"
+        );
+        return;
+    }
     state.bootstrap_in_flight = false;
     if state.book.ready {
         return;
@@ -774,9 +802,16 @@ fn spawn_bootstrap(
     symbol: Symbol,
     source: Arc<dyn SnapshotSource>,
     key_rejected: Arc<AtomicBool>,
+    epoch: u64,
     snap_tx: mpsc::Sender<SnapshotMsg>,
 ) {
-    tokio::spawn(bootstrap_snapshot(symbol, source, key_rejected, snap_tx));
+    tokio::spawn(bootstrap_snapshot(
+        symbol,
+        source,
+        key_rejected,
+        epoch,
+        snap_tx,
+    ));
 }
 
 /// REST-снимок одного символа: через глобальный лимитер, с повтором.
@@ -790,6 +825,7 @@ async fn bootstrap_snapshot(
     symbol: Symbol,
     source: Arc<dyn SnapshotSource>,
     key_rejected: Arc<AtomicBool>,
+    epoch: u64,
     snap_tx: mpsc::Sender<SnapshotMsg>,
 ) {
     let mut backoff = Duration::from_secs(1);
@@ -820,6 +856,7 @@ async fn bootstrap_snapshot(
                 let _ = snap_tx
                     .send(SnapshotMsg {
                         symbol,
+                        epoch,
                         sequence,
                         time: ob.timestamp_ms,
                         bids: ob.bids.iter().map(|l| (l.price, l.qty)).collect(),
@@ -903,6 +940,7 @@ mod resync_tests {
     fn snapshot(sequence: u64, asks: Vec<(Decimal, Decimal)>) -> SnapshotMsg {
         SnapshotMsg {
             symbol: btc(),
+            epoch: 0,
             sequence,
             time: 1,
             bids: vec![(dec!(70), dec!(5))],
@@ -917,8 +955,8 @@ mod resync_tests {
             snapshot(S0, vec![(dec!(71), dec!(5)), (dec!(72), dec!(1))]),
             &mut states,
             out_tx,
-        )
-        .await;
+            0,
+        ).await;
         assert!(states[&btc()].book.ready);
         states
     }
@@ -947,8 +985,8 @@ mod resync_tests {
             snapshot(S0, vec![(dec!(71), dec!(5)), (dec!(72), dec!(1))]),
             &mut states,
             &out_tx,
-        )
-        .await;
+            0,
+        ).await;
 
         let book = &states[&btc()].book;
         assert!(book.ready);
@@ -970,14 +1008,14 @@ mod resync_tests {
         hole.buffer.push_back(diff(998, S0 + 3, vec![]));
         hole.buffer.push_back(diff(S0 + 8, S0 + 9, vec![]));
         let mut states = HashMap::from([(btc(), hole)]);
-        handle_snapshot(snapshot(S0, vec![]), &mut states, &out_tx).await;
+        handle_snapshot(snapshot(S0, vec![]), &mut states, &out_tx, 0).await;
         assert!(!states[&btc()].book.ready, "дыра внутри буфера легла в книгу");
         assert_eq!(states[&btc()].failed_bootstraps, 1);
 
         let mut too_old = SymbolState::new();
         too_old.buffer.push_back(diff(S0 + 5, S0 + 6, vec![]));
         let mut states = HashMap::from([(btc(), too_old)]);
-        handle_snapshot(snapshot(S0, vec![]), &mut states, &out_tx).await;
+        handle_snapshot(snapshot(S0, vec![]), &mut states, &out_tx, 0).await;
         assert!(!states[&btc()].book.ready, "снимок старше буфера принят");
     }
 
@@ -1050,7 +1088,7 @@ mod resync_tests {
         out_rx.try_recv().expect("initial top");
 
         handle_l2_update(&update(S0 + 5, S0 + 6, &[]), &mut states, &out_tx, &boot_tx).await;
-        handle_snapshot(snapshot(2000, vec![(dec!(71), dec!(3))]), &mut states, &out_tx).await;
+        handle_snapshot(snapshot(2000, vec![(dec!(71), dec!(3))]), &mut states, &out_tx, 0).await;
 
         let diff = out_rx.try_recv().expect("diff emitted");
         let has = |p, q| diff.asks.iter().any(|l| l.price == p && l.qty == q);
@@ -1072,8 +1110,42 @@ mod resync_tests {
         resync_all(&mut states, &boot_tx, &key_rejected);
         assert!(!states[&btc()].book.ready);
         assert_eq!(boot_rx.try_recv().ok(), Some(btc()));
+        assert!(boot_rx.try_recv().is_err(), "один запрос на книгу");
+    }
+
+    /// Регрессия: снимок, запрошенный до переподключения WS и пришедший
+    /// после, не ложится в книгу — в нём может не быть пропущенного за
+    /// обрыв. Книга с бутстрапом в полёте перезапрашивается для нового
+    /// соединения, и применяется только его снимок.
+    #[tokio::test]
+    async fn regression_snapshot_from_previous_connection_is_dropped() {
+        let (out_tx, mut out_rx) = mpsc::channel::<OrderBook>(16);
+        let (boot_tx, mut boot_rx) = mpsc::unbounded_channel::<Symbol>();
+        let mut states = ready_states(&out_tx).await;
+        out_rx.try_recv().expect("initial top");
+        let key_rejected = AtomicBool::new(false);
+
+        // Разрыв в соединении 0 — снимок запрошен и в полёте.
+        handle_l2_update(&update(S0 + 5, S0 + 6, &[]), &mut states, &out_tx, &boot_tx).await;
+        assert_eq!(boot_rx.try_recv().ok(), Some(btc()));
+
+        // Переподключение (соединение 1): книгу перезапрашиваем, хоть снимок и в полёте.
         resync_all(&mut states, &boot_tx, &key_rejected);
-        assert!(boot_rx.try_recv().is_err(), "снимок уже запрошен");
+        assert_eq!(boot_rx.try_recv().ok(), Some(btc()), "перезапрос для нового соединения");
+
+        let mut stale = snapshot(1500, vec![(dec!(71), dec!(9))]);
+        stale.epoch = 0;
+        handle_snapshot(stale, &mut states, &out_tx, 1).await;
+        assert!(!states[&btc()].book.ready, "снимок прошлого соединения применён");
+        assert!(out_rx.try_recv().is_err());
+        assert!(states[&btc()].bootstrap_in_flight, "запрос нового соединения в полёте");
+
+        let mut fresh = snapshot(2000, vec![(dec!(71), dec!(3))]);
+        fresh.epoch = 1;
+        handle_snapshot(fresh, &mut states, &out_tx, 1).await;
+        assert!(states[&btc()].book.ready);
+        assert_eq!(states[&btc()].book.last_update_id, 2000);
+        assert!(out_rx.try_recv().is_ok(), "снимок нового соединения эмитится");
     }
 
     /// Фейковый REST: ответы полного стакана по очереди (дальше — успех),
@@ -1143,7 +1215,7 @@ mod resync_tests {
         let key_rejected = Arc::new(AtomicBool::new(false));
         let (snap_tx, mut snap_rx) = mpsc::channel::<SnapshotMsg>(4);
 
-        bootstrap_snapshot(btc(), fake.clone(), key_rejected.clone(), snap_tx.clone()).await;
+        bootstrap_snapshot(btc(), fake.clone(), key_rejected.clone(), 0, snap_tx.clone()).await;
         let snap = snap_rx.try_recv().expect("публичный снимок доставлен");
         assert_eq!(fake.calls(), (1, 1));
         assert!(key_rejected.load(Ordering::Relaxed));
@@ -1153,19 +1225,19 @@ mod resync_tests {
             .push_back(diff(S0 + 1, S0 + 1, vec![change(dec!(73), dec!(2), S0 + 1)]));
         let mut states = HashMap::from([(btc(), st)]);
         let (out_tx, mut out_rx) = mpsc::channel::<OrderBook>(16);
-        handle_snapshot(snap, &mut states, &out_tx).await;
+        handle_snapshot(snap, &mut states, &out_tx, 0).await;
         assert!(states[&btc()].book.ready);
         assert_eq!(states[&btc()].book.last_update_id, S0 + 1);
         let initial = out_rx.try_recv().expect("книга эмитится");
         assert_eq!(initial.asks.len(), 2);
 
-        bootstrap_snapshot(btc(), fake.clone(), key_rejected.clone(), snap_tx.clone()).await;
+        bootstrap_snapshot(btc(), fake.clone(), key_rejected.clone(), 0, snap_tx.clone()).await;
         assert_eq!(fake.calls(), (1, 2), "на том же соединении ключ не пробуем");
 
         let (boot_tx, _boot_rx) = mpsc::unbounded_channel::<Symbol>();
         resync_all(&mut states, &boot_tx, &key_rejected);
         assert!(!key_rejected.load(Ordering::Relaxed), "новое соединение — снова ключ");
-        bootstrap_snapshot(btc(), fake.clone(), key_rejected.clone(), snap_tx).await;
+        bootstrap_snapshot(btc(), fake.clone(), key_rejected.clone(), 0, snap_tx).await;
         assert_eq!(fake.calls(), (2, 2));
     }
 
@@ -1181,7 +1253,7 @@ mod resync_tests {
         let key_rejected = Arc::new(AtomicBool::new(false));
         let (snap_tx, mut snap_rx) = mpsc::channel::<SnapshotMsg>(4);
 
-        bootstrap_snapshot(btc(), fake.clone(), key_rejected.clone(), snap_tx).await;
+        bootstrap_snapshot(btc(), fake.clone(), key_rejected.clone(), 0, snap_tx).await;
         let snap = snap_rx.try_recv().expect("снимок после повтора");
         assert_eq!(snap.sequence, S0);
         assert_eq!(fake.calls(), (2, 0), "повтор полным стаканом, без публичного");
