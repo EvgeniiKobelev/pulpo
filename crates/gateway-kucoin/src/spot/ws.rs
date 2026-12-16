@@ -460,6 +460,12 @@ enum L2Apply {
 /// Применяет сообщение к книге. Изменения с `sequence` не больше книжного
 /// уже в книге (снимок или перекрытое сообщение) — пропускаются; обе стороны
 /// делят одну нумерацию, внутри стороны применяем по возрастанию `sequence`.
+///
+/// Изменение с ценой 0 не уровень: «If the price is 0, ignore the messages
+/// and update the sequence» (дока KuCoin, Level-2 `/market/level2`,
+/// Calibration procedure, шаг 5 — `github.com/Kucoin/kucoin-api-docs`,
+/// `source/localizable/index.html.md`). В книгу его не кладём и не эмитим,
+/// номер книги всё равно сдвигается до `sequenceEnd`.
 fn apply_l2(book: &mut LocalOrderBook, diff: &L2Diff) -> L2Apply {
     let base = book.last_update_id;
     if diff.sequence_end <= base {
@@ -469,7 +475,10 @@ fn apply_l2(book: &mut LocalOrderBook, diff: &L2Diff) -> L2Apply {
         return L2Apply::Gap;
     }
     let fresh = |changes: &[L2Change]| -> Vec<Level> {
-        let mut fresh: Vec<&L2Change> = changes.iter().filter(|c| c.sequence > base).collect();
+        let mut fresh: Vec<&L2Change> = changes
+            .iter()
+            .filter(|c| c.sequence > base && !c.price.is_zero())
+            .collect();
         fresh.sort_by_key(|c| c.sequence);
         fresh
             .into_iter()
@@ -994,6 +1003,41 @@ mod resync_tests {
         handle_l2_update(&update(S0 + 7, S0 + 7, &[("71", "2", S0 + 7)]), &mut states, &out_tx, &boot_tx).await;
         assert!(boot_rx.try_recv().is_err(), "один снимок на цикл ресинка");
         assert_eq!(states[&btc()].buffer.len(), 2);
+    }
+
+    /// Регрессия: изменение с ценой 0 (правило доки KuCoin — игнорировать,
+    /// `sequence` сдвинуть) не создаёт уровень и не эмитится: аск с ценой 0
+    /// скрещивал книгу до ресинка. Следующее сообщение сшивается без разрыва.
+    #[tokio::test]
+    async fn regression_zero_price_change_moves_sequence_only() {
+        let (out_tx, mut out_rx) = mpsc::channel::<OrderBook>(16);
+        let (boot_tx, mut boot_rx) = mpsc::unbounded_channel::<Symbol>();
+        let mut states = ready_states(&out_tx).await;
+        out_rx.try_recv().expect("initial top");
+
+        handle_l2_update(
+            &update(S0 + 1, S0 + 1, &[("0", "1.5", S0 + 1)]),
+            &mut states,
+            &out_tx,
+            &boot_tx,
+        )
+        .await;
+        let book = &states[&btc()].book;
+        assert!(!book.asks.contains_key(&Decimal::ZERO), "уровень с ценой 0 в книге");
+        assert_eq!(book.asks.keys().next(), Some(&dec!(71)), "книга скрещена");
+        assert_eq!(book.last_update_id, S0 + 1, "sequence сдвинут");
+        assert!(out_rx.try_recv().is_err(), "цена 0 не эмитится");
+
+        handle_l2_update(
+            &update(S0 + 2, S0 + 2, &[("71", "4", S0 + 2)]),
+            &mut states,
+            &out_tx,
+            &boot_tx,
+        )
+        .await;
+        assert!(boot_rx.try_recv().is_err(), "разрыва нет");
+        let live = out_rx.try_recv().expect("следующее изменение эмитится");
+        assert_eq!(live.sequence, Some(S0 + 2));
     }
 
     /// Регрессия: ресинк эмитит diff против прежней книги — пропавший
