@@ -546,8 +546,7 @@ async fn maintain_l2(
                     return;
                 };
                 if msg.msg_type == "welcome" {
-                    epoch += 1;
-                    resync_all(&mut states, &boot_tx, &key_rejected);
+                    resync_all(&mut states, &boot_tx, &key_rejected, &mut epoch);
                     continue;
                 }
                 let Some(data) = msg.data else {
@@ -586,12 +585,15 @@ fn request_snapshot(
 /// соединения пересинхронизируются REST-снимком сразу (эмит — diff против
 /// прежней книги). Перезапрос — и книгам с бутстрапом в полёте: снимок,
 /// запрошенный до обрыва, отбросит `handle_snapshot` по поколению
-/// соединения. Отвергнутый на прошлом соединении ключ пробуем снова.
+/// соединения (`epoch` здесь растёт на единицу). Отвергнутый на прошлом
+/// соединении ключ пробуем снова.
 fn resync_all(
     states: &mut HashMap<Symbol, SymbolState>,
     boot_tx: &mpsc::UnboundedSender<Symbol>,
     key_rejected: &AtomicBool,
+    epoch: &mut u64,
 ) {
+    *epoch += 1;
     key_rejected.store(false, Ordering::Relaxed);
     let mut resynced = 0usize;
     for (symbol, state) in states.iter_mut() {
@@ -1154,8 +1156,9 @@ mod resync_tests {
         let (boot_tx, mut boot_rx) = mpsc::unbounded_channel::<Symbol>();
         let mut states = ready_states(&out_tx).await;
         let key_rejected = AtomicBool::new(false);
+        let mut epoch = 0;
 
-        resync_all(&mut states, &boot_tx, &key_rejected);
+        resync_all(&mut states, &boot_tx, &key_rejected, &mut epoch);
         assert!(!states[&btc()].book.ready);
         assert_eq!(boot_rx.try_recv().ok(), Some(btc()));
         assert!(boot_rx.try_recv().is_err(), "один запрос на книгу");
@@ -1172,13 +1175,15 @@ mod resync_tests {
         let mut states = ready_states(&out_tx).await;
         out_rx.try_recv().expect("initial top");
         let key_rejected = AtomicBool::new(false);
+        let mut epoch = 0;
 
         // Разрыв в соединении 0 — снимок запрошен и в полёте.
         handle_l2_update(&update(S0 + 5, S0 + 6, &[]), &mut states, &out_tx, &boot_tx).await;
         assert_eq!(boot_rx.try_recv().ok(), Some(btc()));
 
         // Переподключение (соединение 1): книгу перезапрашиваем, хоть снимок и в полёте.
-        resync_all(&mut states, &boot_tx, &key_rejected);
+        resync_all(&mut states, &boot_tx, &key_rejected, &mut epoch);
+        assert_eq!(epoch, 1, "новое соединение — новое поколение");
         assert_eq!(
             boot_rx.try_recv().ok(),
             Some(btc()),
@@ -1187,7 +1192,7 @@ mod resync_tests {
 
         let mut stale = snapshot(1500, vec![(dec!(71), dec!(9))]);
         stale.epoch = 0;
-        handle_snapshot(stale, &mut states, &out_tx, 1).await;
+        handle_snapshot(stale, &mut states, &out_tx, epoch).await;
         assert!(
             !states[&btc()].book.ready,
             "снимок прошлого соединения применён"
@@ -1199,8 +1204,8 @@ mod resync_tests {
         );
 
         let mut fresh = snapshot(2000, vec![(dec!(71), dec!(3))]);
-        fresh.epoch = 1;
-        handle_snapshot(fresh, &mut states, &out_tx, 1).await;
+        fresh.epoch = epoch;
+        handle_snapshot(fresh, &mut states, &out_tx, epoch).await;
         assert!(states[&btc()].book.ready);
         assert_eq!(states[&btc()].book.last_update_id, 2000);
         assert!(
@@ -1313,7 +1318,7 @@ mod resync_tests {
         assert_eq!(fake.calls(), (1, 2), "на том же соединении ключ не пробуем");
 
         let (boot_tx, _boot_rx) = mpsc::unbounded_channel::<Symbol>();
-        resync_all(&mut states, &boot_tx, &key_rejected);
+        resync_all(&mut states, &boot_tx, &key_rejected, &mut 0);
         assert!(
             !key_rejected.load(Ordering::Relaxed),
             "новое соединение — снова ключ"
