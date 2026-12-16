@@ -1,6 +1,7 @@
 use crate::futures::mapper::*;
 use futures::{SinkExt, StreamExt};
 use gateway_core::*;
+use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -9,6 +10,9 @@ use tracing::{debug, info, warn};
 
 const WS_URL: &str = "wss://fx-ws.gateio.ws/v4/ws/usdt";
 const EXCHANGE: ExchangeId = ExchangeId::GateFutures;
+/// Глубина `futures.order_book`: Gate шлёт только полные снимки top-20
+/// (event `all`, ~7 в секунду; вживую 16.12.2026), дельт в канале нет.
+const TOP_LEVELS: usize = 20;
 
 // ---------------------------------------------------------------------------
 // Core helper
@@ -181,6 +185,54 @@ async fn subscribe_and_stream(
 }
 
 // ---------------------------------------------------------------------------
+// Order book: снимки top-20 → дельты
+// ---------------------------------------------------------------------------
+
+/// Кадр `futures.order_book` → снимок книги; `contract` кадра главнее
+/// `fallback`.
+fn parse_book(json: &serde_json::Value, fallback: &Symbol) -> Option<OrderBook> {
+    let result = json.get("result")?;
+    let raw: GateFuturesWsOrderBookResult = serde_json::from_value(result.clone()).ok()?;
+    Some(raw.into_orderbook(fallback.clone()))
+}
+
+/// Снимки top-20 → `OrderBook` с семантикой дельт (контракт `LocalOrderBook`):
+/// первый снимок символа — книга целиком, дальше — diff против прошлого
+/// снимка, уровень, ушедший из top-20, — qty=0. Сырой снимок потребитель,
+/// применяющий книги как дельты (density), принял бы за upsert, и ушедший
+/// уровень висел бы у него до следующей сверки. Снимок после реконнекта —
+/// тот же diff.
+#[derive(Default)]
+struct SnapshotDiffer {
+    books: HashMap<Symbol, LocalOrderBook>,
+}
+
+impl SnapshotDiffer {
+    /// `None` — снимок совпал с прошлым, эмитить нечего.
+    fn next(&mut self, snap: OrderBook) -> Option<OrderBook> {
+        let mut book = LocalOrderBook::with_max_per_side(TOP_LEVELS);
+        book.set_snapshot(
+            snap.bids.iter().map(|l| (l.price, l.qty)),
+            snap.asks.iter().map(|l| (l.price, l.qty)),
+            snap.sequence.unwrap_or(0),
+        );
+        let diff = self
+            .books
+            .get(&snap.symbol)
+            .map(|prev| book.diff_against_prev(prev, TOP_LEVELS));
+        self.books.insert(snap.symbol.clone(), book);
+
+        let Some((bids, asks)) = diff else {
+            return Some(snap);
+        };
+        if bids.is_empty() && asks.is_empty() {
+            return None;
+        }
+        Some(OrderBook { bids, asks, ..snap })
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Single-symbol streams
 // ---------------------------------------------------------------------------
 
@@ -191,19 +243,16 @@ pub async fn stream_orderbook(
     let contract = unified_to_gate(symbol);
     let payload = vec![
         serde_json::Value::String(contract),
-        serde_json::Value::String("20".into()),
+        serde_json::Value::String(TOP_LEVELS.to_string()),
         serde_json::Value::String("0".into()),
     ];
     let sym = symbol.clone();
     let raw_stream = subscribe_and_stream("futures.order_book", payload).await?;
+    let mut differ = SnapshotDiffer::default();
 
     Ok(Box::pin(raw_stream.filter_map(move |json| {
-        let sym = sym.clone();
-        async move {
-            let result = json.get("result")?;
-            let raw: GateFuturesWsOrderBookResult = serde_json::from_value(result.clone()).ok()?;
-            Some(raw.into_orderbook(sym))
-        }
+        let ob = parse_book(&json, &sym).and_then(|snap| differ.next(snap));
+        async move { ob }
     })))
 }
 
@@ -292,7 +341,7 @@ pub async fn stream_orderbooks_batch(
             "futures.order_book",
             vec![
                 serde_json::Value::String(contract),
-                serde_json::Value::String("20".into()),
+                serde_json::Value::String(TOP_LEVELS.to_string()),
                 serde_json::Value::String("0".into()),
             ],
         );
@@ -383,7 +432,7 @@ pub async fn stream_orderbooks_batch(
                                 "futures.order_book",
                                 vec![
                                     serde_json::Value::String(contract),
-                                    serde_json::Value::String("20".into()),
+                                    serde_json::Value::String(TOP_LEVELS.to_string()),
                                     serde_json::Value::String("0".into()),
                                 ],
                             );
@@ -414,13 +463,10 @@ pub async fn stream_orderbooks_batch(
     });
 
     let default_sym = symbols.first().cloned().unwrap_or_else(|| Symbol::new("", ""));
+    let mut differ = SnapshotDiffer::default();
     Ok(Box::pin(ReceiverStream::new(rx).filter_map(move |json| {
-        let default = default_sym.clone();
-        async move {
-            let result = json.get("result")?;
-            let raw: GateFuturesWsOrderBookResult = serde_json::from_value(result.clone()).ok()?;
-            Some(raw.into_orderbook(default))
-        }
+        let ob = parse_book(&json, &default_sym).and_then(|snap| differ.next(snap));
+        async move { ob }
     })))
 }
 
@@ -568,4 +614,61 @@ pub async fn stream_trades_batch(
             Some(raw.into_trade())
         }
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+    use serde_json::json;
+
+    fn snapshot(id: u64, asks: &[(&str, i64)]) -> serde_json::Value {
+        let asks: Vec<serde_json::Value> =
+            asks.iter().map(|(p, s)| json!({"p": p, "s": s})).collect();
+        json!({
+            "channel": "futures.order_book",
+            "event": "all",
+            "result": {
+                "t": 1797420784185u64,
+                "contract": "DOGE_USDT",
+                "id": id,
+                "bids": [{"p": "0.1000", "s": 500}],
+                "asks": asks
+            }
+        })
+    }
+
+    /// Регрессия screener-density#3: снимки `futures.order_book` идут
+    /// потребителю дельтами — уровень, ушедший из top-20, приходит с qty=0,
+    /// неизменные уровни не повторяются.
+    #[test]
+    fn regression_snapshot_diff_zeroes_levels_left_top20() {
+        let fallback = Symbol::new("", "");
+        let mut differ = SnapshotDiffer::default();
+        let mut next = |json: serde_json::Value| {
+            parse_book(&json, &fallback).and_then(|snap| differ.next(snap))
+        };
+
+        let first = next(snapshot(1, &[("0.1001", 300), ("0.1002", 200)]))
+            .expect("первый снимок эмитится целиком");
+        assert_eq!(first.symbol, Symbol::new("DOGE", "USDT"));
+        assert_eq!(first.bids.len(), 1);
+        assert_eq!(first.asks.len(), 2);
+
+        let diff =
+            next(snapshot(2, &[("0.1001", 300), ("0.1003", 100)])).expect("изменение эмитится");
+        let asks: Vec<_> = diff.asks.iter().map(|l| (l.price, l.qty)).collect();
+        assert_eq!(
+            asks,
+            vec![(dec!(0.1002), dec!(0)), (dec!(0.1003), dec!(100))],
+            "ушедший уровень — qty=0, неизменный 0.1001 не повторяется"
+        );
+        assert!(diff.bids.is_empty(), "неизменный bid в diff не попадает");
+        assert_eq!(diff.sequence, Some(2));
+
+        assert!(
+            next(snapshot(3, &[("0.1001", 300), ("0.1003", 100)])).is_none(),
+            "тот же снимок — эмитить нечего"
+        );
+    }
 }
