@@ -844,14 +844,26 @@ mod tests {
         let (snap_tx, snap_rx) = mpsc::channel::<SnapshotMsg>(1);
         drop(snap_rx);
         let rest = rest();
-        handle_ws_event(&books("snapshot", 10, -1), &mut states, &out_tx, &rest, &snap_tx)
-            .await
-            .unwrap();
+        handle_ws_event(
+            &books("snapshot", 10, -1),
+            &mut states,
+            &out_tx,
+            &rest,
+            &snap_tx,
+        )
+        .await
+        .unwrap();
         assert!(matches!(out_rx.try_recv(), Ok(BookEvent::Book(_))));
         // Книга на 10, update ссылается на 11 — пропущено звено.
-        handle_ws_event(&books("update", 12, 11), &mut states, &out_tx, &rest, &snap_tx)
-            .await
-            .unwrap();
+        handle_ws_event(
+            &books("update", 12, 11),
+            &mut states,
+            &out_tx,
+            &rest,
+            &snap_tx,
+        )
+        .await
+        .unwrap();
         assert!(!states[&btc()].book.ready);
         assert_stale(out_rx.try_recv().ok(), StaleReason::SequenceGap);
         assert!(out_rx.try_recv().is_err(), "книга эмитнута до ресинка");

@@ -68,10 +68,15 @@ impl Exchange for GateSpot {
     }
 
     async fn stream_orderbooks_batch(&self, symbols: &[Symbol]) -> Result<BoxStream<OrderBook>> {
-        Ok(books_only(self.stream_orderbook_events_batch(symbols).await?))
+        Ok(books_only(
+            self.stream_orderbook_events_batch(symbols).await?,
+        ))
     }
 
-    async fn stream_orderbook_events_batch(&self, symbols: &[Symbol]) -> Result<BoxStream<BookEvent>> {
+    async fn stream_orderbook_events_batch(
+        &self,
+        symbols: &[Symbol],
+    ) -> Result<BoxStream<BookEvent>> {
         ws::stream_orderbook_events_batch(&self.config, symbols).await
     }
 

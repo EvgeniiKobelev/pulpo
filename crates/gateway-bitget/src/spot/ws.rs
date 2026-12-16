@@ -812,7 +812,10 @@ mod gap_tests {
         assert!(h.emitted().is_empty(), "после разрыва книга не эмитится");
         assert_eq!(
             h.stale(),
-            vec![(vec![bitget_symbol_to_unified(INST)], StaleReason::SequenceGap)],
+            vec![(
+                vec![bitget_symbol_to_unified(INST)],
+                StaleReason::SequenceGap
+            )],
             "книга объявлена несшитой"
         );
         assert_eq!(h.resubs(), vec![sub_arg("books", INST)]);

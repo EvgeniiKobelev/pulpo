@@ -35,9 +35,16 @@ pub trait Exchange: Send + Sync + 'static {
     /// [`BookEvent::Stale`]: с какого момента книга может расходиться с
     /// биржей (обрыв соединения, разрыв последовательности). По умолчанию —
     /// те же книги без отметок: такой гейтвей о несшитых книгах не сообщает.
-    async fn stream_orderbook_events_batch(&self, symbols: &[Symbol]) -> Result<BoxStream<BookEvent>> {
+    async fn stream_orderbook_events_batch(
+        &self,
+        symbols: &[Symbol],
+    ) -> Result<BoxStream<BookEvent>> {
         use futures::StreamExt;
-        Ok(Box::pin(self.stream_orderbooks_batch(symbols).await?.map(BookEvent::Book)))
+        Ok(Box::pin(
+            self.stream_orderbooks_batch(symbols)
+                .await?
+                .map(BookEvent::Book),
+        ))
     }
 
     async fn stream_trades_batch(&self, symbols: &[Symbol]) -> Result<BoxStream<Trade>> {
