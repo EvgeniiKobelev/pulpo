@@ -686,16 +686,9 @@ async fn handle_snapshot(
                     timestamp_ms: 0,
                     sequence: Some(prev_book.last_update_id),
                 };
-                let _ = out_tx.send(BookEvent::Book(ob)).await;
-                // Пустая книга — не сшитая: следующий `Book` символа после
-                // отметки — снова успешный ресинк.
-                let _ = out_tx
-                    .send(BookEvent::Stale {
-                        exchange: ExchangeId::BinanceFutures,
-                        symbols: vec![snap.symbol.clone()],
-                        reason: StaleReason::SequenceGap,
-                    })
-                    .await;
+                // Purge, а не Book: книга очищена, но не сшита — `Stale` разрыва
+                // уже отправлен, сшитой её сделает следующий успешный ресинк.
+                let _ = out_tx.send(BookEvent::Purge(ob)).await;
             }
             // Потребитель книгу снял — книга гейтвея тоже пуста, но с прежним
             // номером: следующий успешный снимок пойдёт веткой ресинка, и
@@ -1085,10 +1078,35 @@ mod resync_tests {
     /// be minutes away on a hot symbol.
     #[tokio::test]
     async fn resync_purges_stale_book_after_repeated_failures() {
-        let mut states: HashMap<Symbol, SymbolState> = HashMap::new();
-        states.insert(ston(), stale_state(1000));
-
+        let mut states = HashMap::from([(ston(), SymbolState::new())]);
         let (out_tx, mut out_rx) = mpsc::channel::<BookEvent>(16);
+        // Книга со стенкой 1.7638 сшита на 1000 и уходит в ресинк настоящим
+        // разрывом (канал снапшотов закрыт — ресинк не ходит в сеть).
+        let wall = SnapshotMsg {
+            symbol: ston(),
+            last_update_id: 1000,
+            bids: vec![(dec!(1.7593), dec!(372.7))],
+            asks: vec![(dec!(1.7594), dec!(514.1)), (dec!(1.7638), dec!(476833.3))],
+        };
+        handle_snapshot(wall, &mut states, &out_tx).await;
+        assert!(matches!(out_rx.try_recv(), Ok(BookEvent::Book(_))));
+        let rest = Arc::new(BinanceFuturesRest::new(&ExchangeConfig::default()));
+        let (snap_tx, snap_rx) = mpsc::channel::<SnapshotMsg>(1);
+        drop(snap_rx);
+        let gap = serde_json::json!({
+            "e": "depthUpdate", "E": 1, "s": "TONUSDT",
+            "U": 1003, "u": 1008, "pu": 1002, "b": [], "a": []
+        });
+        handle_ws_event(
+            &gap,
+            &mut states,
+            &out_tx,
+            &rest,
+            &snap_tx,
+            SnapshotDepth::default(),
+        )
+        .await
+        .unwrap();
 
         let mut events = Vec::new();
         for _ in 0..PURGE_AFTER_FAILURES {
@@ -1125,12 +1143,14 @@ mod resync_tests {
             }
         }
 
-        // Пустая книга не сшита — за purge идёт отметка.
-        let [purge, stale]: [BookEvent; 2] = events
+        // Контракт: Stale разрыва, затем Purge — книга очищена, но не сшита.
+        let [stale, purge]: [BookEvent; 2] = events
             .try_into()
-            .expect("expected a purge emit and a Stale mark after repeated failures");
+            .expect("expected the gap Stale and a purge after repeated failures");
         assert_stale(Some(stale), StaleReason::SequenceGap);
-        let purge = purge.book().expect("purge — книга");
+        let BookEvent::Purge(purge) = purge else {
+            panic!("после проваленных ресинков ждали Purge, пришло {purge:?}");
+        };
         let level = purge
             .asks
             .iter()

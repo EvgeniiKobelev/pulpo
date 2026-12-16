@@ -305,8 +305,9 @@ pub async fn stream_candles(
 ///    snapshot. После re-sync отдаётся diff между старой и новой книгой
 ///    (удалённые уровни как qty=0).
 /// 8. Обрыв соединения шарда — `BookEvent::Stale` всех его книг, разрыв
-///    sequence и purge — `Stale` символа. Следующий `Book` символа — книга
-///    снова сшита (цепочкой после реконнекта или ресинком).
+///    sequence — `Stale` символа, purge — `BookEvent::Purge` (книга очищена,
+///    но не сшита). Следующий `Book` символа — книга снова сшита (цепочкой
+///    после реконнекта или ресинком).
 ///
 /// Автоматически шардит подписки на несколько WS-соединений
 /// (`MAX_STREAMS_PER_CONNECTION` потоков на соединение).
@@ -659,16 +660,9 @@ async fn handle_snapshot(
                     timestamp_ms: 0,
                     sequence: Some(prev_book.last_update_id),
                 };
-                let _ = out_tx.send(BookEvent::Book(ob)).await;
-                // Пустая книга — не сшитая: следующий `Book` символа после
-                // отметки — снова успешный ресинк.
-                let _ = out_tx
-                    .send(BookEvent::Stale {
-                        exchange: ExchangeId::BinanceSpot,
-                        symbols: vec![snap.symbol.clone()],
-                        reason: StaleReason::SequenceGap,
-                    })
-                    .await;
+                // Purge, а не Book: книга очищена, но не сшита — `Stale` разрыва
+                // уже отправлен, сшитой её сделает следующий успешный ресинк.
+                let _ = out_tx.send(BookEvent::Purge(ob)).await;
             }
             // Потребитель книгу снял — книга гейтвея тоже пуста, но с прежним
             // номером: следующий успешный снимок пойдёт веткой ресинка, и
@@ -869,7 +863,7 @@ mod resync_tests {
     ) -> Vec<BookEvent> {
         let mut events = Vec::new();
         while let Ok(event) = out_rx.try_recv() {
-            if let BookEvent::Book(ob) = &event {
+            if let BookEvent::Book(ob) | BookEvent::Purge(ob) = &event {
                 mirror.apply_diff(
                     ob.bids.iter().map(|l| (l.price, l.qty)),
                     ob.asks.iter().map(|l| (l.price, l.qty)),
@@ -959,7 +953,21 @@ mod resync_tests {
         drain_into(&mut mirror, &mut out_rx);
         assert!(!mirror.asks.is_empty());
 
-        states.get_mut(&sol()).expect("symbol state").book.ready = false;
+        // Книга не сшита по настоящему разрыву: на 1000, событие с 1005
+        // (канал снапшотов закрыт — ресинк не ходит в сеть).
+        let rest = Arc::new(BinanceRest::new(&ExchangeConfig::default()));
+        let (snap_tx, snap_rx) = mpsc::channel::<SnapshotMsg>(1);
+        drop(snap_rx);
+        handle_ws_event(
+            &depth(1005, 1008),
+            &mut states,
+            &out_tx,
+            &rest,
+            &snap_tx,
+            SnapshotDepth::default(),
+        )
+        .await
+        .unwrap();
         for _ in 0..PURGE_AFTER_FAILURES {
             let st = states.get_mut(&sol()).expect("symbol state");
             st.buffer.push_back(diff(996, 1003));
@@ -971,16 +979,26 @@ mod resync_tests {
             mirror.bids.is_empty() && mirror.asks.is_empty(),
             "purge снял книгу у потребителя"
         );
-        // Пустая книга не сшита — за purge идёт отметка.
-        assert!(matches!(events.first(), Some(BookEvent::Book(_))));
-        assert_stale(events.into_iter().nth(1), StaleReason::SequenceGap);
+        // Контракт: Stale разрыва, затем Purge — книга очищена, но не сшита.
+        assert!(
+            matches!(
+                events.as_slice(),
+                [BookEvent::Stale { .. }, BookEvent::Purge(_)]
+            ),
+            "ждали [Stale, Purge], пришло {events:?}"
+        );
+        assert_stale(events.into_iter().next(), StaleReason::SequenceGap);
 
         let same_book = SnapshotMsg {
             last_update_id: 2000,
             ..snapshot()
         };
         handle_snapshot(same_book, &mut states, &out_tx).await;
-        drain_into(&mut mirror, &mut out_rx);
+        let events = drain_into(&mut mirror, &mut out_rx);
+        assert!(
+            matches!(events.as_slice(), [BookEvent::Book(_)]),
+            "ресинк — Book: книга снова сшита, пришло {events:?}"
+        );
         let book = &states[&sol()].book;
         assert!(book.ready);
         assert_eq!(

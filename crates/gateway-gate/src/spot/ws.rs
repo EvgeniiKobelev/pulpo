@@ -1007,6 +1007,7 @@ mod gap_tests {
                     BookEvent::Stale {
                         symbols, reason, ..
                     } => self.stales.push((symbols, reason)),
+                    BookEvent::Purge(_) => panic!("Gate не снимает книги purge"),
                 }
             }
         }

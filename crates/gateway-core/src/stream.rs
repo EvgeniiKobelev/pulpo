@@ -61,7 +61,8 @@ pub fn ws_data<T: Send + 'static>(frames: BoxStream<WsFrame<T>>) -> BoxStream<T>
 }
 
 /// Только дифы книг — `stream_orderbooks_batch` поверх стрима событий
-/// (`Exchange::stream_orderbook_events_batch`), без `BookEvent::Stale`.
+/// (`Exchange::stream_orderbook_events_batch`): без `BookEvent::Stale`,
+/// `Purge` — обычным дифом, как до появления событий.
 pub fn books_only(events: BoxStream<BookEvent>) -> BoxStream<OrderBook> {
     use futures::StreamExt;
     Box::pin(events.filter_map(|event| async move { event.book() }))
@@ -220,24 +221,29 @@ mod tests {
         assert_eq!(ws_data(frames).collect::<Vec<_>>().await, vec![1, 2]);
 
         let symbol = Symbol::new("BTC", "USDT");
-        let book = OrderBook {
+        let book = |sequence| OrderBook {
             exchange: ExchangeId::BinanceSpot,
             symbol: symbol.clone(),
             bids: vec![],
             asks: vec![],
             timestamp_ms: 1,
-            sequence: Some(7),
+            sequence: Some(sequence),
         };
         let events: BoxStream<BookEvent> = Box::pin(futures::stream::iter([
             BookEvent::Stale {
                 exchange: ExchangeId::BinanceSpot,
-                symbols: vec![symbol],
+                symbols: vec![symbol.clone()],
                 reason: StaleReason::Disconnected,
             },
-            BookEvent::Book(book),
+            BookEvent::Purge(book(6)),
+            BookEvent::Book(book(7)),
         ]));
         let books = books_only(events).collect::<Vec<_>>().await;
-        assert_eq!(books.len(), 1, "Stale прошёл в стрим книг");
-        assert_eq!(books[0].sequence, Some(7));
+        let sequences: Vec<_> = books.iter().map(|b| b.sequence).collect();
+        assert_eq!(
+            sequences,
+            vec![Some(6), Some(7)],
+            "Stale прошёл в стрим книг или Purge выпал"
+        );
     }
 }

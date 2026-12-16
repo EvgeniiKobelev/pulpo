@@ -760,6 +760,7 @@ mod gap_tests {
                     BookEvent::Stale {
                         symbols, reason, ..
                     } => self.stales.push((symbols, reason)),
+                    BookEvent::Purge(_) => panic!("Bitget не снимает книги purge"),
                 }
             }
         }

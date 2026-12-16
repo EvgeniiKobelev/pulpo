@@ -123,18 +123,27 @@ impl OrderBook {
 
 /// Событие стрима книг для потребителя, которому важно, сшита ли книга с
 /// биржей (`Exchange::stream_orderbook_events_batch`).
+///
+/// Контракт по символу: `Stale` → 0..n `Purge` → `Book`. После `Stale` книга
+/// может расходиться с биржей; `Purge` её очищает, но сшитой не делает;
+/// первый `Book` после `Stale` — книга снова сшита. Ресинк гейтвея эмитит
+/// diff против прежней книги, поэтому `Purge` применять обязательно — иначе
+/// снятые им уровни останутся у потребителя после ресинка.
 #[derive(Debug, Clone)]
 pub enum BookEvent {
     /// Дифф книги — то же, что отдаёт `stream_orderbooks_batch`.
     Book(OrderBook),
-    /// Книги `symbols` с этого момента могут расходиться с биржей. Следующий
-    /// `Book` символа — книга снова сшита (ресинк гейтвея эмитит его diff
-    /// против прежней книги).
+    /// Книги `symbols` с этого момента могут расходиться с биржей — до
+    /// следующего `Book` символа.
     Stale {
         exchange: ExchangeId,
         symbols: Vec<Symbol>,
         reason: StaleReason,
     },
+    /// Гейтвей снял несшитую книгу: удаления (qty=0) всех прежних уровней
+    /// после нескольких проваленных ресинков. Применить как дифф; книга
+    /// остаётся несшитой до следующего `Book`.
+    Purge(OrderBook),
 }
 
 /// Почему гейтвей объявил книги несшитыми.
@@ -147,10 +156,11 @@ pub enum StaleReason {
 }
 
 impl BookEvent {
-    /// Дифф книги; `None` — у `Stale`.
+    /// Дифф книги — у `Book` и `Purge` (так их отдаёт
+    /// `stream_orderbooks_batch`); `None` — у `Stale`.
     pub fn book(self) -> Option<OrderBook> {
         match self {
-            BookEvent::Book(book) => Some(book),
+            BookEvent::Book(book) | BookEvent::Purge(book) => Some(book),
             BookEvent::Stale { .. } => None,
         }
     }

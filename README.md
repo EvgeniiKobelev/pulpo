@@ -138,7 +138,7 @@ The base `Exchange` trait provides a unified interface for all spot and futures 
 | `stream_candles` | `async fn(&Symbol, Interval) -> Result<BoxStream<Candle>>` | Candle updates |
 | `stream_trades_batch` | `async fn(&[Symbol]) -> Result<BoxStream<Trade>>` | Multi-symbol trades (single connection) |
 | `stream_orderbooks_batch` | `async fn(&[Symbol]) -> Result<BoxStream<OrderBook>>` | Multi-symbol order books |
-| `stream_orderbook_events_batch` | `async fn(&[Symbol]) -> Result<BoxStream<BookEvent>>` | Same books plus `BookEvent::Stale` marks: from this point a book may diverge from the exchange (disconnect, sequence gap); the symbol's next `Book` is in sync again. Default — books without marks |
+| `stream_orderbook_events_batch` | `async fn(&[Symbol]) -> Result<BoxStream<BookEvent>>` | Same books plus marks, per symbol `Stale` → 0..n `Purge` → `Book`: `Stale` — from this point a book may diverge from the exchange (disconnect, sequence gap); `Purge` — the gateway cleared a non-synced book (apply as a diff, still not in sync); the next `Book` is in sync again. Default — books without marks |
 
 ### FuturesExchange trait
 
