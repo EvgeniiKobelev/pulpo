@@ -60,8 +60,13 @@ impl GateRest {
     /// GET /spot/order_book?currency_pair={}&limit={}
     pub async fn orderbook(&self, symbol: &Symbol, depth: u16) -> Result<OrderBook> {
         let pair = unified_to_gate(symbol);
-        // Потолок Gate: limit > 1000 → 400 INVALID_PARAM_VALUE (вживую 16.12.2026).
-        let depth = depth.min(1000);
+        // Не глубже 100 — максимум `limit` по доке Gate (changelog v4.17.1,
+        // https://www.gate.com/docs/developers/apiv4/en/). Глубже Gate отдаёт
+        // общий снимок из кэша возрастом до ~80 с (один `id` при `limit`
+        // 101–1000, замер 16.12.2026): сверка по нему гасила бы свежие уровни
+        // и возвращала снятые. Сверке потребителя хватает top-100 — глубже
+        // книгу ведут дельты `spot.obu` (400 уровней).
+        let depth = depth.min(100);
         let url = format!(
             "{}/spot/order_book?currency_pair={}&limit={}&with_id=true",
             self.base_url, pair, depth
