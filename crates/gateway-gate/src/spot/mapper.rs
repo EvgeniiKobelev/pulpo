@@ -245,36 +245,6 @@ impl GateWsTradeResult {
     }
 }
 
-#[derive(Debug, Deserialize)]
-pub struct GateWsOrderBookResult {
-    #[serde(default)]
-    pub t: Option<u64>,
-    #[serde(default, rename = "lastUpdateId")]
-    pub last_update_id: Option<u64>,
-    #[serde(default)]
-    pub s: Option<String>,
-    pub asks: Vec<Vec<String>>,
-    pub bids: Vec<Vec<String>>,
-}
-
-impl GateWsOrderBookResult {
-    pub fn into_orderbook(self, fallback_symbol: Symbol) -> OrderBook {
-        let symbol = self
-            .s
-            .as_deref()
-            .map(gate_pair_to_unified)
-            .unwrap_or(fallback_symbol);
-        OrderBook {
-            exchange: ExchangeId::Gate,
-            symbol,
-            bids: parse_levels(&self.bids),
-            asks: parse_levels(&self.asks),
-            timestamp_ms: self.t.unwrap_or(0),
-            sequence: self.last_update_id,
-        }
-    }
-}
-
 /// Сообщение канала `spot.obu` (Order Book V2), поток `ob.{pair}.{level}`.
 ///
 /// Первое сообщение после подписки — полный снимок (`full: true`, без `U`),
@@ -669,28 +639,6 @@ mod tests {
         assert_eq!(trade.side, Side::Sell);
         assert_eq!(trade.trade_id, Some("309143071".into()));
         assert_eq!(trade.timestamp_ms, 1606292218213);
-    }
-
-    #[test]
-    fn test_ws_orderbook_conversion() {
-        let raw = GateWsOrderBookResult {
-            t: Some(1700000000000),
-            last_update_id: Some(48791820),
-            s: Some("BTC_USDT".into()),
-            asks: vec![vec!["50001.00".into(), "2.0".into()]],
-            bids: vec![vec!["50000.00".into(), "1.0".into()]],
-        };
-
-        let ob = raw.into_orderbook(Symbol::new("BTC", "USDT"));
-        assert_eq!(ob.exchange, ExchangeId::Gate);
-        assert_eq!(ob.symbol.base, "BTC");
-        assert_eq!(ob.symbol.quote, "USDT");
-        assert_eq!(ob.bids.len(), 1);
-        assert_eq!(ob.asks.len(), 1);
-        assert_eq!(ob.bids[0].price, dec!(50000.00));
-        assert_eq!(ob.asks[0].price, dec!(50001.00));
-        assert_eq!(ob.sequence, Some(48791820));
-        assert_eq!(ob.timestamp_ms, 1700000000000);
     }
 
     /// Кадры `spot.obu` сняты вживую 16.12.2026: у полного снимка нет `U`,
