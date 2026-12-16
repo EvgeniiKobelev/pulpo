@@ -578,8 +578,8 @@ async fn maintain_l2(
     // Ключ отвергнут на текущем WS-соединении — снимки публичные; сбрасывает
     // `welcome` (в том числе плановое переподключение раз в 24 ч).
     let key_rejected = Arc::new(AtomicBool::new(false));
-    // Поколение WS-соединения: растёт на каждом `welcome`. Снимок,
-    // запрошенный в прошлом поколении, не знает пропущенного за обрыв.
+    // Поколение WS-соединения: растёт на обрыве и на каждом `welcome`.
+    // Снимок, запрошенный в прошлом поколении, не знает пропущенного за обрыв.
     let mut epoch: u64 = 0;
     let (snap_tx, mut snap_rx) = mpsc::channel::<SnapshotMsg>(256);
     let (boot_tx, mut boot_rx) = mpsc::unbounded_channel::<SnapshotRequest>();
@@ -629,11 +629,7 @@ async fn maintain_l2(
                 let msg = match frame {
                     WsFrame::Data(msg) => msg,
                     WsFrame::Disconnected => {
-                        // Соединение оборвалось: книги с этого момента могут расходиться с биржей.
-                        // Состояние не трогаем — `welcome` нового соединения отправит их в
-                        // REST-ресинк (`resync_all`).
-                        let symbols = states.keys().cloned().collect();
-                        send_stale(&out_tx, EXCHANGE, symbols, StaleReason::Disconnected).await;
+                        handle_disconnect(&states, &out_tx, &mut epoch).await;
                         continue;
                     }
                 };
@@ -676,14 +672,32 @@ fn request_snapshot(
     });
 }
 
+/// WS оборвался: книги с этого момента могут расходиться с биржей, и
+/// поколение соединения кончается. Снимок, запрошенный до обрыва, не знает
+/// пропущенного за него — `handle_snapshot` отбросит его по поколению, даже
+/// если он придёт раньше `welcome` нового соединения: иначе после `Stale`
+/// пришёл бы `Book` несшитой книги, а `welcome` молча увёл бы её в ресинк.
+/// Состояние книг не трогаем — в REST-ресинк их отправит `welcome`
+/// (`resync_all`).
+async fn handle_disconnect(
+    states: &HashMap<Symbol, SymbolState>,
+    out_tx: &mpsc::Sender<BookEvent>,
+    epoch: &mut u64,
+) {
+    *epoch += 1;
+    let symbols = states.keys().cloned().collect();
+    send_stale(out_tx, EXCHANGE, symbols, StaleReason::Disconnected).await;
+}
+
 /// WS (пере)подключился: сообщения, пропущенные без связи, не придут, а
 /// тихая книга может не прислать нового и через минуту — все книги
 /// соединения пересинхронизируются REST-снимком через
 /// `RESYNC_SNAPSHOT_DELAY`, когда поток нового соединения уже идёт (эмит —
 /// diff против прежней книги). Перезапрос — и книгам с бутстрапом в полёте: снимок,
 /// запрошенный до обрыва, отбросит `handle_snapshot` по поколению
-/// соединения (`epoch` здесь растёт на единицу). Отвергнутый на прошлом
-/// соединении ключ пробуем снова.
+/// соединения (оно выросло уже на обрыве, `handle_disconnect`, и здесь
+/// растёт ещё на единицу). Отвергнутый на прошлом соединении ключ пробуем
+/// снова.
 fn resync_all(
     states: &mut HashMap<Symbol, SymbolState>,
     boot_tx: &mpsc::UnboundedSender<SnapshotRequest>,
@@ -776,8 +790,9 @@ async fn handle_snapshot(
         return None;
     };
     // Снимок прошлого соединения: пропущенного за обрыв в нём может не быть,
-    // а дельты, с которыми его сшивать, остались в старом соединении. Для
-    // нового `resync_all` уже запросил свой — флаг полёта не трогаем.
+    // а дельты, с которыми его сшивать, остались в старом соединении. Новому
+    // соединению свой снимок запросит (или уже запросил) `resync_all` по
+    // `welcome` — флаг полёта не трогаем.
     if snap.epoch != epoch {
         debug!(
             symbol = %snap.symbol,
@@ -1642,6 +1657,57 @@ mod resync_tests {
             "снимок ресинка — после паузы на старт потока нового соединения"
         );
         assert!(boot_rx.try_recv().is_err(), "один запрос на книгу");
+    }
+
+    /// Регрессия (ревью rc-1, Б1): снимок, запрошенный до обрыва WS и
+    /// пришедший между обрывом и `welcome` нового соединения, применялся —
+    /// поколение росло только на `welcome`. Потребитель после
+    /// `Stale{Disconnected}` получал `Book` книги без пропущенного за обрыв и
+    /// снимал отметку, а `welcome` затем молча уводил книгу в ресинк.
+    /// Поколение кончается обрывом: такой снимок отбрасывается, и первый
+    /// `Book` после `Stale` — ресинк нового соединения.
+    #[tokio::test]
+    async fn regression_snapshot_between_disconnect_and_welcome_is_dropped() {
+        let (out_tx, mut out_rx) = mpsc::channel::<BookEvent>(16);
+        let (boot_tx, mut boot_rx) = mpsc::unbounded_channel::<SnapshotRequest>();
+        let mut states = ready_states(&out_tx).await;
+        out_rx.try_recv().expect("initial top");
+        let key_rejected = AtomicBool::new(false);
+        let mut epoch = 0;
+
+        // Разрыв в соединении 0 — снимок запрошен в поколении 0.
+        handle_l2_update(&update(S0 + 5, S0 + 6, &[]), &mut states, &out_tx, &boot_tx).await;
+        assert_stale(out_rx.try_recv().ok(), StaleReason::SequenceGap);
+        assert_eq!(boot_rx.try_recv().ok(), Some(request(Duration::ZERO)));
+
+        // Обрыв — отметка всех книг.
+        handle_disconnect(&states, &out_tx, &mut epoch).await;
+        assert_stale(out_rx.try_recv().ok(), StaleReason::Disconnected);
+
+        // Снимок поколения 0 приходит раньше `welcome` — не применяется.
+        let mut late = snapshot(S0 + 5, vec![(dec!(71), dec!(9))]);
+        late.epoch = 0;
+        handle_snapshot(late, &mut states, &out_tx, epoch).await;
+        assert!(
+            out_rx.try_recv().is_err(),
+            "после Stale пришёл Book снимка мёртвого соединения"
+        );
+        assert!(!states[&btc()].book.ready);
+
+        // `welcome` — ресинк; первый Book после Stale — снимок нового соединения.
+        resync_all(&mut states, &boot_tx, &key_rejected, &mut epoch);
+        assert_eq!(
+            boot_rx.try_recv().ok(),
+            Some(request(RESYNC_SNAPSHOT_DELAY))
+        );
+        let mut fresh = snapshot(2000, vec![(dec!(71), dec!(3))]);
+        fresh.epoch = epoch;
+        handle_snapshot(fresh, &mut states, &out_tx, epoch).await;
+        assert!(states[&btc()].book.ready);
+        assert!(
+            matches!(out_rx.try_recv(), Ok(BookEvent::Book(_))),
+            "ресинк нового соединения эмитится"
+        );
     }
 
     /// Регрессия: снимок, запрошенный до переподключения WS и пришедший
