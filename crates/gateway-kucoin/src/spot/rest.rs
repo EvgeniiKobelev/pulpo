@@ -1,13 +1,42 @@
 use crate::spot::mapper::*;
+use base64::Engine;
 use gateway_core::*;
-use reqwest::Client;
+use hmac::{Hmac, Mac};
+use reqwest::{Client, RequestBuilder};
+use sha2::Sha256;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const BASE_URL: &str = "https://api.kucoin.com";
 const EXCHANGE: ExchangeId = ExchangeId::Kucoin;
 
+/// `KC-API-KEY-VERSION`. Ключ коллектора создан с apiVersion 3, но
+/// проверено 14.12.2026: подпись с версией "2" и passphrase, зашифрованным
+/// HMAC, такой ключ принимает — полный стакан BTC-USDT вернул 200.
+const API_KEY_VERSION: &str = "2";
+
+/// Ключ API: полный стакан (`/api/v3/market/orderbook/level2`) без подписи
+/// KuCoin не отдаёт. Debug не выводим — в полях секреты.
+struct ApiCredentials {
+    key: String,
+    secret: String,
+    passphrase: String,
+}
+
+impl ApiCredentials {
+    fn from_config(config: &ExchangeConfig) -> Option<Self> {
+        let non_empty = |v: &Option<String>| v.as_deref().filter(|s| !s.is_empty()).map(String::from);
+        Some(Self {
+            key: non_empty(&config.api_key)?,
+            secret: non_empty(&config.api_secret)?,
+            passphrase: non_empty(&config.passphrase)?,
+        })
+    }
+}
+
 pub struct KucoinRest {
     client: Client,
     base_url: String,
+    credentials: Option<ApiCredentials>,
 }
 
 impl KucoinRest {
@@ -19,14 +48,46 @@ impl KucoinRest {
         Self {
             client,
             base_url: BASE_URL.to_string(),
+            credentials: ApiCredentials::from_config(config),
         }
+    }
+
+    /// Задан ли ключ: с ним стартовый снимок книги — полный стакан, без
+    /// него — публичный `level2_100` (см. [`KucoinRest::full_orderbook`]).
+    pub fn has_credentials(&self) -> bool {
+        self.credentials.is_some()
     }
 
     /// Helper: send GET, check HTTP status, deserialize KuCoin response wrapper.
     ///
     /// KuCoin wraps all responses in `{ "code": "200000", "data": ... }`.
     async fn fetch<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T> {
-        let resp = self.client.get(url).send().await.map_err(|e| {
+        self.send(self.client.get(url)).await
+    }
+
+    /// GET приватного эндпоинта с подписью ключа: `path` — путь с query,
+    /// как он уходит в URL (query входит в подписываемую строку).
+    async fn fetch_signed<T: serde::de::DeserializeOwned>(
+        &self,
+        credentials: &ApiCredentials,
+        path: &str,
+    ) -> Result<T> {
+        let timestamp = now_ms();
+        let sign = sign_request(&credentials.secret, timestamp, "GET", path, "")?;
+        let passphrase = hmac_sha256_base64(&credentials.secret, &credentials.passphrase)?;
+        let request = self
+            .client
+            .get(format!("{}{}", self.base_url, path))
+            .header("KC-API-KEY", &credentials.key)
+            .header("KC-API-SIGN", sign)
+            .header("KC-API-TIMESTAMP", timestamp.to_string())
+            .header("KC-API-PASSPHRASE", passphrase)
+            .header("KC-API-KEY-VERSION", API_KEY_VERSION);
+        self.send(request).await
+    }
+
+    async fn send<T: serde::de::DeserializeOwned>(&self, request: RequestBuilder) -> Result<T> {
+        let resp = request.send().await.map_err(|e| {
             GatewayError::Rest {
                 exchange: EXCHANGE,
                 message: e.to_string(),
@@ -78,6 +139,27 @@ impl KucoinRest {
             self.base_url, level, pair
         );
         let raw: KucoinOrderBookRaw = self.fetch(&url).await?;
+        Ok(raw.into_orderbook(symbol.clone()))
+    }
+
+    /// GET /api/v3/market/orderbook/level2?symbol=... — полный стакан с
+    /// `sequence` для сшивки с `/market/level2`. Только с ключом (вес 3, пул
+    /// Spot, право General).
+    ///
+    /// Без ключа — публичный `level2_100`: его `sequence` сшивается с
+    /// дельтами, но верны только стартовые 100 уровней и пришедшие дельтой.
+    /// Уровень глубже 100, не менявшийся после старта, при сдвиге цены
+    /// окажется в top-100 без объёма — деградация глубины для потребителя
+    /// без ключа.
+    pub async fn full_orderbook(&self, symbol: &Symbol) -> Result<OrderBook> {
+        let Some(credentials) = &self.credentials else {
+            return self.orderbook(symbol, 100).await;
+        };
+        let path = format!(
+            "/api/v3/market/orderbook/level2?symbol={}",
+            unified_to_kucoin(symbol)
+        );
+        let raw: KucoinOrderBookRaw = self.fetch_signed(credentials, &path).await?;
         Ok(raw.into_orderbook(symbol.clone()))
     }
 
@@ -181,5 +263,76 @@ impl KucoinRest {
         }
 
         Ok(wrapper.data)
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// `base64(HMAC-SHA256(secret, msg))` — подпись запроса и шифрование
+/// passphrase у KuCoin.
+fn hmac_sha256_base64(secret: &str, msg: &str) -> Result<String> {
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(secret.as_bytes()).map_err(|e| GatewayError::Auth {
+            exchange: EXCHANGE,
+            message: format!("hmac key: {e}"),
+        })?;
+    mac.update(msg.as_bytes());
+    Ok(base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes()))
+}
+
+/// `KC-API-SIGN`: подписывается `timestamp + METHOD + путь с query + тело`;
+/// query — как в URL, без перекодирования, у GET тело пустое.
+fn sign_request(
+    secret: &str,
+    timestamp_ms: u64,
+    method: &str,
+    path_with_query: &str,
+    body: &str,
+) -> Result<String> {
+    hmac_sha256_base64(
+        secret,
+        &format!("{timestamp_ms}{method}{path_with_query}{body}"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Эталон посчитан openssl:
+    /// `printf '%s' "$msg" | openssl dgst -sha256 -hmac test-secret -binary | base64`.
+    #[test]
+    fn sign_request_matches_openssl() {
+        let sign = sign_request(
+            "test-secret",
+            1797420000000,
+            "GET",
+            "/api/v3/market/orderbook/level2?symbol=BTC-USDT",
+            "",
+        )
+        .unwrap();
+        assert_eq!(sign, "QqruoEa6a81pwBSBETzyXClXcc0oD68irh6V2Vd5vVA=");
+
+        let passphrase = hmac_sha256_base64("test-secret", "test-pass").unwrap();
+        assert_eq!(passphrase, "+KGfNXdTCAFagUD1lg/kgwlqIgMFeba97YWwVk6avzw=");
+    }
+
+    #[test]
+    fn credentials_need_all_three_fields() {
+        let mut config = ExchangeConfig {
+            api_key: Some("k".into()),
+            api_secret: Some("s".into()),
+            passphrase: Some("p".into()),
+            ..Default::default()
+        };
+        assert!(KucoinRest::new(&config).has_credentials());
+        config.passphrase = Some(String::new());
+        assert!(!KucoinRest::new(&config).has_credentials());
+        assert!(!KucoinRest::new(&ExchangeConfig::default()).has_credentials());
     }
 }
