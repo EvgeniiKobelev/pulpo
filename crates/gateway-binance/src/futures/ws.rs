@@ -27,11 +27,15 @@ const MAX_BUFFER: usize = 16384;
 /// успешного re-sync (на горячих символах — минуты).
 const PURGE_AFTER_FAILURES: u32 = 3;
 
-const WS_URL: &str = "wss://fstream.binance.com/ws";
-const COMBINED_WS_URL: &str = "wss://fstream.binance.com/stream";
+/// Routed-адреса: старые `wss://fstream.binance.com/ws` и `/stream` Binance
+/// вывела 2026-04-23 — markPrice, kline и forceOrder на них молчат. Depth и
+/// сырой `@trade` — на `/public`, остальные рыночные стримы — на `/market`.
+const WS_URL: &str = "wss://fstream.binance.com/public/ws";
+const COMBINED_WS_URL: &str = "wss://fstream.binance.com/public/stream";
+const MARKET_WS_URL: &str = "wss://fstream.binance.com/market/ws";
 
 /// Maximum number of streams per single WebSocket connection.
-/// Binance allows up to 200 but we stay well below the limit
+/// Binance allows up to 1024 but we stay well below the limit
 /// to avoid connection resets caused by excessive data throughput.
 const MAX_STREAMS_PER_CONNECTION: usize = 100;
 
@@ -162,7 +166,12 @@ async fn subscribe_and_stream_with(
                                 break;
                             }
                             Some(Err(e)) => {
-                                warn!("Binance Futures WS error: {}", e);
+                                warn!(
+                                    streams = streams.len(),
+                                    first = streams.first().map(String::as_str).unwrap_or_default(),
+                                    "Binance Futures WS error: {}",
+                                    e
+                                );
                                 break;
                             }
                             None => {
@@ -273,7 +282,7 @@ pub async fn stream_candles(
         unified_to_binance(symbol).to_lowercase(),
         interval_to_binance(interval)
     );
-    let raw = subscribe_and_stream(WS_URL, vec![stream_name]).await?;
+    let raw = subscribe_and_stream(MARKET_WS_URL, vec![stream_name]).await?;
 
     Ok(Box::pin(raw.filter_map(|json| async move {
         let raw: BinanceFuturesWsKlineMsg = serde_json::from_value(json).ok()?;
@@ -290,7 +299,7 @@ pub async fn stream_mark_price(
         "{}@markPrice@1s",
         unified_to_binance(symbol).to_lowercase()
     );
-    let raw = subscribe_and_stream(WS_URL, vec![stream_name]).await?;
+    let raw = subscribe_and_stream(MARKET_WS_URL, vec![stream_name]).await?;
 
     Ok(Box::pin(raw.filter_map(|json| async move {
         let raw: BinanceWsMarkPriceRaw = serde_json::from_value(json).ok()?;
@@ -307,7 +316,7 @@ pub async fn stream_liquidations(
         "{}@forceOrder",
         unified_to_binance(symbol).to_lowercase()
     );
-    let raw = subscribe_and_stream(WS_URL, vec![stream_name]).await?;
+    let raw = subscribe_and_stream(MARKET_WS_URL, vec![stream_name]).await?;
 
     Ok(Box::pin(raw.filter_map(|json| async move {
         let raw: BinanceWsForceOrderMsg = serde_json::from_value(json).ok()?;
@@ -748,7 +757,7 @@ fn parse_level(raw: &[String; 2]) -> Option<(Decimal, Decimal)> {
 /// sharding subscriptions across several WebSocket connections to stay
 /// within Binance limits and avoid connection resets.
 ///
-/// Uses the `/stream` endpoint with SUBSCRIBE method instead of URL query
+/// Uses the `/public/stream` endpoint with SUBSCRIBE method instead of URL query
 /// params to avoid URL-length issues with many symbols.
 pub async fn stream_trades_combined(
     _config: &ExchangeConfig,

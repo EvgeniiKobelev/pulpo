@@ -154,7 +154,12 @@ async fn subscribe_and_stream(
                                 break;
                             }
                             Some(Err(e)) => {
-                                warn!("Binance WS error: {}", e);
+                                warn!(
+                                    streams = streams.len(),
+                                    first = streams.first().map(String::as_str).unwrap_or_default(),
+                                    "Binance WS error: {}",
+                                    e
+                                );
                                 break;
                             }
                             None => {
