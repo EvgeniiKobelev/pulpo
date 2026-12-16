@@ -1,7 +1,7 @@
 use crate::spot::mapper::*;
 use futures::{SinkExt, StreamExt};
 use gateway_core::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -15,9 +15,20 @@ const WS_URL: &str = "wss://ws.bitget.com/v3/ws/public";
 /// (`identical_prints`, `book_collector.rs`) — менять только вместе с ним.
 const TOP_LEVELS: usize = 500;
 
-/// Bitget публикует ограничение ~50 подписок на одно соединение. Держим
-/// консервативный 40 чтобы не упереться при добавлении символов.
+/// UTA quick-start: «It is strongly recommended to subscribe to fewer than 50
+/// channels per connection». Держим 40 — по нему режет батчи коллектор
+/// реплея (`identical_prints`, `book_collector.rs`).
 const MAX_ARGS_PER_CONNECTION: usize = 40;
+
+/// Подписок `books` в одном сообщении и пауза между сообщениями. Замер
+/// 16.12.2026: V3 сбрасывает соединение (TCP reset, без close-кадра и error
+/// event), если за ~1 с на нём больше ~20 подписок `books`: 40 одним
+/// сообщением или 4 × 10 подряд — сброс через 1–1,4 с. Пачки по 10 раз в 1 с
+/// проходят, в том числе 13 соединений разом и плановая переподписка. В
+/// документации такого лимита нет, у v2 его нет. Сделки (`publicTrade`, 50
+/// одним сообщением) не рвутся — их подписка идёт одним сообщением.
+const BOOKS_ARGS_PER_MESSAGE: usize = 10;
+const SUB_PACE: Duration = Duration::from_secs(1);
 
 /// Сколько ждём WS-снапшот после переподписки на разрыве seq, прежде чем
 /// переподписаться снова; дальше ожидание удваивается до `RESUB_BACKOFF_MAX`.
@@ -43,23 +54,38 @@ async fn subscribe_and_stream(
     args: Vec<serde_json::Value>,
     periodic_resub: bool,
 ) -> Result<BoxStream<serde_json::Value>> {
+    // Лимит темпа подписок V3 касается `books` — остальное одним сообщением.
+    let args_per_message = args.len().max(1);
     Ok(ws_data(
-        subscribe_and_stream_inner(args, periodic_resub, None).await?,
+        subscribe_and_stream_inner(WS_URL, args, args_per_message, periodic_resub, None).await?,
     ))
 }
 
 /// Поток `books` с каналом переподписки отдельных символов: шард шлёт туда
 /// arg символа, у которого разошёлся seq, и Bitget отвечает свежим
 /// WS-снапшотом с настоящим seq — цепочка дельт продолжается от него.
+/// Подписка — пачками по `BOOKS_ARGS_PER_MESSAGE` не чаще `SUB_PACE`.
 async fn subscribe_books(
+    url: &str,
     args: Vec<serde_json::Value>,
 ) -> Result<(
     BoxStream<WsFrame<serde_json::Value>>,
     mpsc::UnboundedSender<serde_json::Value>,
 )> {
     let (resub_tx, resub_rx) = mpsc::unbounded_channel();
-    let stream = subscribe_and_stream_inner(args, true, Some(resub_rx)).await?;
+    let stream =
+        subscribe_and_stream_inner(url, args, BOOKS_ARGS_PER_MESSAGE, true, Some(resub_rx)).await?;
     Ok((stream, resub_tx))
+}
+
+/// Темп отправки пачек подписки: первая сразу, следующие — не чаще
+/// `SUB_PACE`. `Delay`, а не `Burst` по умолчанию: между плановыми
+/// переподписками темп простаивает 300 с, и `Burst` выпустил бы все пачки
+/// залпом — тот самый сброс.
+fn subscribe_pace() -> tokio::time::Interval {
+    let mut pace = tokio::time::interval(SUB_PACE);
+    pace.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    pace
 }
 
 /// Следующий arg на переподписку; без канала — никогда.
@@ -74,29 +100,27 @@ async fn next_resub(
 
 /// Кадры с `data` идут как `WsFrame::Data`; на каждом обрыве, перед
 /// реконнектом, — одна отметка `WsFrame::Disconnected`.
+///
+/// Подписка (на старте, после реконнекта и плановая) идёт из цикла чтения
+/// пачками по `args_per_message`, не чаще `SUB_PACE` (см.
+/// `BOOKS_ARGS_PER_MESSAGE`). Переподписки символов ждут конца пачек и идут
+/// той же очередью.
 async fn subscribe_and_stream_inner(
+    url: &str,
     args: Vec<serde_json::Value>,
+    args_per_message: usize,
     periodic_resub: bool,
     mut resub_rx: Option<mpsc::UnboundedReceiver<serde_json::Value>>,
 ) -> Result<BoxStream<WsFrame<serde_json::Value>>> {
-    let (ws_stream, _) =
-        connect_timeout(connect_async(WS_URL))
-            .await
-            .map_err(|e| GatewayError::WebSocket {
-                exchange: ExchangeId::BitgetSpot,
-                message: e.to_string(),
-            })?;
-
-    let (mut write, read) = ws_stream.split();
-
-    let sub = serde_json::json!({"op": "subscribe", "args": args.clone()});
-    write
-        .send(Message::text(sub.to_string()))
+    let url = url.to_string();
+    let (ws_stream, _) = connect_timeout(connect_async(url.as_str()))
         .await
         .map_err(|e| GatewayError::WebSocket {
             exchange: ExchangeId::BitgetSpot,
             message: e.to_string(),
         })?;
+
+    let (write, read) = ws_stream.split();
 
     let (tx, rx) = mpsc::channel::<WsFrame<serde_json::Value>>(2048);
 
@@ -107,6 +131,9 @@ async fn subscribe_and_stream_inner(
         let mut idle = ReadIdle::new(WS_READ_IDLE_TIMEOUT);
 
         'outer: loop {
+            let mut pending: VecDeque<Vec<serde_json::Value>> =
+                args.chunks(args_per_message).map(<[_]>::to_vec).collect();
+            let mut sub_pace = subscribe_pace();
             let _ = write.send(Message::text("ping".to_string())).await;
             let mut ping_interval = tokio::time::interval(Duration::from_secs(30));
             ping_interval.tick().await;
@@ -134,18 +161,31 @@ async fn subscribe_and_stream_inner(
                             break;
                         }
                     }
-                    _ = resub_interval.tick(), if periodic_resub => {
-                        debug!("Bitget spot WS: periodic resubscribe to refresh stale levels");
-                        let sub = serde_json::json!({"op":"subscribe","args":args.clone()});
+                    _ = sub_pace.tick(), if !pending.is_empty() => {
+                        let Some(batch) = pending.pop_front() else {
+                            continue;
+                        };
+                        let sub = serde_json::json!({"op": "subscribe", "args": batch});
                         if write.send(Message::text(sub.to_string())).await.is_err() {
                             break;
                         }
                     }
-                    Some(arg) = next_resub(&mut resub_rx) => {
-                        let sub = serde_json::json!({"op": "subscribe", "args": [arg]});
-                        if write.send(Message::text(sub.to_string())).await.is_err() {
-                            break;
+                    _ = resub_interval.tick(), if periodic_resub && pending.is_empty() => {
+                        debug!("Bitget spot WS: periodic resubscribe to refresh stale levels");
+                        pending.extend(args.chunks(args_per_message).map(<[_]>::to_vec));
+                    }
+                    Some(arg) = next_resub(&mut resub_rx), if pending.is_empty() => {
+                        // Волна разрывов — одной пачкой, а не сообщением на символ.
+                        let mut batch = vec![arg];
+                        if let Some(rx) = resub_rx.as_mut() {
+                            while batch.len() < args_per_message {
+                                match rx.try_recv() {
+                                    Ok(arg) => batch.push(arg),
+                                    Err(_) => break,
+                                }
+                            }
                         }
+                        pending.push_back(batch);
                     }
                     msg = read.next() => {
                         idle.touch();
@@ -211,19 +251,10 @@ async fn subscribe_and_stream_inner(
                 }
                 warn!("Bitget WS reconnecting in {backoff:?}…");
                 tokio::time::sleep(backoff).await;
-                match connect_timeout(connect_async(WS_URL)).await {
+                // Подписка — в начале витка 'outer, пачками из цикла чтения.
+                match connect_timeout(connect_async(url.as_str())).await {
                     Ok((ws, _)) => {
-                        let (mut new_write, new_read) = ws.split();
-                        let sub = serde_json::json!({"op": "subscribe", "args": args.clone()});
-                        if new_write
-                            .send(Message::text(sub.to_string()))
-                            .await
-                            .is_err()
-                        {
-                            warn!("Bitget WS subscribe failed after reconnect");
-                            backoff = (backoff * 2).min(Duration::from_secs(30));
-                            continue;
-                        }
+                        let (new_write, new_read) = ws.split();
                         write = new_write;
                         read = new_read;
                         backoff = Duration::from_secs(1);
@@ -362,7 +393,7 @@ pub async fn stream_orderbook_events_batch(
     let (out_tx, out_rx) = mpsc::channel::<BookEvent>(8192);
 
     for chunk in all_args.chunks(MAX_ARGS_PER_CONNECTION) {
-        let (raw, resub_tx) = subscribe_books(chunk.to_vec()).await?;
+        let (raw, resub_tx) = subscribe_books(WS_URL, chunk.to_vec()).await?;
         let shard_tx = out_tx.clone();
         tokio::spawn(maintain_shard(raw, shard_tx, resub_tx));
     }
@@ -991,5 +1022,121 @@ mod gap_tests {
         assert!(h.emitted().is_empty());
         assert_eq!(h.resubs(), vec![sub_arg("books", INST)]);
         assert!(!h.state().book.ready);
+    }
+}
+
+#[cfg(test)]
+mod subscribe_tests {
+    use super::*;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_tungstenite::WebSocketStream;
+
+    /// Сообщения `subscribe`, принятые сервером: символы и время прихода.
+    type Subscribes = Vec<(Vec<String>, std::time::Instant)>;
+
+    /// Читает сообщения `subscribe`, пока в них не наберётся `symbols` символов.
+    async fn read_subscribes(ws: &mut WebSocketStream<TcpStream>, symbols: usize) -> Subscribes {
+        let mut subs = Subscribes::new();
+        while subs.iter().map(|(s, _)| s.len()).sum::<usize>() < symbols {
+            let Some(Ok(Message::Text(text))) = ws.next().await else {
+                panic!("клиент закрыл соединение до подписки");
+            };
+            if text == "ping" {
+                continue;
+            }
+            let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(json["op"], "subscribe");
+            let symbols = json["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|arg| arg["symbol"].as_str().unwrap().to_string())
+                .collect();
+            subs.push((symbols, std::time::Instant::now()));
+        }
+        subs
+    }
+
+    fn symbols(prefix: &str, count: usize) -> Vec<String> {
+        (0..count).map(|i| format!("{prefix}{i}USDT")).collect()
+    }
+
+    fn assert_paced(subs: &Subscribes) {
+        for pair in subs.windows(2) {
+            let gap = pair[1].1 - pair[0].1;
+            assert!(
+                gap >= Duration::from_millis(900),
+                "пачки подписки через {gap:?}"
+            );
+        }
+    }
+
+    /// Регрессия #27: Bitget V3 сбрасывает соединение без кода, если за ~1 с
+    /// на нём больше ~20 подписок `books`, а гейтвей слал весь шард одним
+    /// сообщением — на старте, после каждого реконнекта (сброс повторялся) и
+    /// в плановой переподписке: 38 сбросов на старте коллектора 16.12.2026.
+    /// Теперь пачки по 10 не чаще раза в секунду, и переподписки символов на
+    /// разрыве идут той же очередью после первичной подписки.
+    #[tokio::test]
+    async fn regression_books_subscribe_in_paced_batches() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            // Шард 20 и 12 переподписок, после реконнекта — снова шард.
+            let first = read_subscribes(&mut ws, 32).await;
+            ws.close(None).await.unwrap();
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let second = read_subscribes(&mut ws, 20).await;
+            let _ = done_tx.send((first, second));
+            // Держим соединение, пока тест проверяет.
+            std::future::pending::<()>().await;
+        });
+
+        let shard = symbols("S", 20);
+        let args = shard.iter().map(|s| sub_arg("books", s)).collect();
+        let (_stream, resub_tx) = subscribe_books(&format!("ws://{addr}"), args)
+            .await
+            .unwrap();
+        // Волна разрывов: 12 символов просят переподписку сразу.
+        let resubs = symbols("R", 12);
+        for s in &resubs {
+            resub_tx.send(sub_arg("books", s)).unwrap();
+        }
+
+        let (first, second) = tokio::time::timeout(Duration::from_secs(15), done_rx)
+            .await
+            .expect("сервер не дождался подписок")
+            .unwrap();
+
+        let sent: Vec<&[String]> = first.iter().map(|(s, _)| s.as_slice()).collect();
+        assert_eq!(
+            sent,
+            vec![&shard[..10], &shard[10..], &resubs[..10], &resubs[10..]]
+        );
+        assert_paced(&first);
+
+        let sent: Vec<&[String]> = second.iter().map(|(s, _)| s.as_slice()).collect();
+        assert_eq!(sent, vec![&shard[..10], &shard[10..]], "после реконнекта");
+        assert_paced(&second);
+    }
+
+    /// Между плановыми переподписками темп простаивает 300 с; после простоя
+    /// первая пачка уходит сразу, следующая — не раньше `SUB_PACE`, а не
+    /// залпом.
+    #[tokio::test(start_paused = true)]
+    async fn subscribe_pace_does_not_burst_after_idle() {
+        let mut pace = subscribe_pace();
+        pace.tick().await;
+        tokio::time::advance(Duration::from_secs(300)).await;
+
+        let t0 = tokio::time::Instant::now();
+        pace.tick().await;
+        assert_eq!(t0.elapsed(), Duration::ZERO);
+        pace.tick().await;
+        assert!(t0.elapsed() >= SUB_PACE);
     }
 }
