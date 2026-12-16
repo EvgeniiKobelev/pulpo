@@ -1,8 +1,12 @@
+use crate::rate_limit::spot_limiter;
 use crate::spot::mapper::*;
 use crate::spot::rest::KucoinRest;
 use futures::{SinkExt, StreamExt};
 use gateway_core::*;
+use rust_decimal::Decimal;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -10,6 +14,26 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::{debug, info, warn};
 
 const EXCHANGE: ExchangeId = ExchangeId::Kucoin;
+
+/// Сколько уровней локальной книги на сторону держим и отдаём. Канал
+/// `/market/level2` идёт по всей глубине (у BTC 45% изменений глубже
+/// 100-го уровня): дальние уровни обрезаем, «дыры» глубже 1000 на top-100
+/// не влияют.
+const TOP_LEVELS: usize = 1000;
+
+/// Буфер дельт символа, пока ждём REST-снимок. BTC шлёт ~437 сообщ./с —
+/// 16384 хватает на ~37 с. При переполнении выбрасываем старейшие: снимок
+/// снимается, когда запрос выходит из очереди лимитера, и сшивается со
+/// свежими дельтами; не сшился (снимок старше буфера) — перезапрос.
+const MAX_BUFFER: usize = 16384;
+/// После стольких подряд неудачных bootstrap'ов считаем книгу безнадёжно
+/// протухшей и эмитим purge (qty=0 по ранее отданным уровням), чтобы
+/// downstream снял зомби до следующего успешного re-sync.
+const PURGE_AFTER_FAILURES: u32 = 3;
+/// Вес REST-снимка стакана в пуле Spot.
+const SNAPSHOT_WEIGHT: u32 = 3;
+/// KuCoin принимает до 100 символов в одном топике.
+const SYMBOLS_PER_TOPIC: usize = 100;
 
 /// Monotonic counter for unique message IDs.
 static MSG_ID: AtomicU64 = AtomicU64::new(1);
@@ -148,8 +172,11 @@ async fn run_ws_loop(
                     match msg {
                         Some(Ok(Message::Text(text))) => {
                             if let Ok(ws_msg) = serde_json::from_str::<KucoinWsMessage>(&text) {
-                                // Skip non-message types (pong, ack, welcome)
-                                if ws_msg.msg_type != "message" {
+                                // Skip pong и ack. `welcome` приходит на каждое
+                                // (пере)подключение: шард стакана по нему
+                                // пересинхронизирует книги, у остальных
+                                // стримов в нём нет `data`.
+                                if ws_msg.msg_type != "message" && ws_msg.msg_type != "welcome" {
                                     continue;
                                 }
                                 if tx.send(ws_msg).await.is_err() {
@@ -212,31 +239,12 @@ fn subscribe_and_stream(
 // Single-symbol streams
 // ---------------------------------------------------------------------------
 
-/// Stream order-book snapshots (depth 5) for a single symbol.
+/// Стакан одного символа — батч из одного символа, та же семантика дифов.
 pub async fn stream_orderbook(
     config: &ExchangeConfig,
     symbol: &Symbol,
 ) -> Result<BoxStream<OrderBook>> {
-    let pair = unified_to_kucoin(symbol);
-    let topic = format!("/spotMarket/level2Depth5:{pair}");
-    let sym = symbol.clone();
-    let mut rx = subscribe_and_stream(config, vec![topic]);
-
-    let (tx_out, rx_out) = mpsc::channel::<OrderBook>(256);
-    tokio::spawn(async move {
-        while let Some(msg) = recv_while_open(&mut rx, &tx_out).await {
-            if let Some(data) = msg.data {
-                if let Ok(depth) = serde_json::from_value::<KucoinWsDepthData>(data) {
-                    let ob = depth.into_orderbook(sym.clone());
-                    if tx_out.send(ob).await.is_err() {
-                        return;
-                    }
-                }
-            }
-        }
-    });
-
-    Ok(Box::pin(ReceiverStream::new(rx_out)))
+    stream_orderbooks_batch(config, std::slice::from_ref(symbol)).await
 }
 
 /// Stream real-time trades for a single symbol.
@@ -298,10 +306,22 @@ pub async fn stream_candles(
 // Batch (multi-symbol) streams
 // ---------------------------------------------------------------------------
 
-/// Stream order-book snapshots for multiple symbols over a single WS connection.
+/// Стрим консистентного стакана (до 1000 уровней на сторону) для множества
+/// символов через `/market/level2` (дельты по всей глубине) на одном
+/// WS-соединении, по образцу Binance spot:
 ///
-/// KuCoin supports comma-separated symbols in a single topic subscription
-/// (up to 100 symbols per topic).
+/// 1. Дельты символа буферизуются до REST-снимка; снимки идут через
+///    глобальный лимитер (`SNAPSHOT_WEIGHT` за снимок).
+/// 2. Снимок с ключом — полный стакан, без ключа — публичный `level2_100`
+///    (деградация глубины, см. `KucoinRest::full_orderbook`).
+/// 3. Сшивка: сообщения с `sequenceEnd <= snapshot` отбрасываются, первое
+///    применимое — `sequenceStart <= snapshot + 1`; внутри сообщения
+///    применяются только изменения с `sequence` больше книжного.
+/// 4. Дальше `sequenceStart == sequenceEnd прошлого + 1`; разрыв → новый
+///    REST-снимок.
+/// 5. На initial sync эмитим top-1000, каждая дельта — `OrderBook` с
+///    пришедшими уровнями (qty=0 — удаление).
+/// 6. Ресинк (разрыв, переподключение WS) эмитит diff против прежней книги.
 pub async fn stream_orderbooks_batch(
     config: &ExchangeConfig,
     symbols: &[Symbol],
@@ -310,45 +330,28 @@ pub async fn stream_orderbooks_batch(
         return Ok(Box::pin(futures::stream::empty()));
     }
 
-    // KuCoin allows up to 100 symbols per topic, so we split into chunks.
     let pairs: Vec<String> = symbols.iter().map(unified_to_kucoin).collect();
     let topics: Vec<String> = pairs
-        .chunks(100)
-        .map(|chunk| format!("/spotMarket/level2Depth5:{}", chunk.join(",")))
+        .chunks(SYMBOLS_PER_TOPIC)
+        .map(|chunk| format!("/market/level2:{}", chunk.join(",")))
         .collect();
-    let mut rx = subscribe_and_stream(config, topics);
+    let rest = Arc::new(KucoinRest::new(config));
+    if rest.has_credentials() {
+        info!(
+            symbols = symbols.len(),
+            "KuCoin Spot level2: snapshots — full order book by API key"
+        );
+    } else {
+        info!(
+            symbols = symbols.len(),
+            "KuCoin Spot level2: no API key — snapshots from public level2_100, depth beyond 100 levels is partial"
+        );
+    }
+    let rx = subscribe_and_stream(config, topics);
+    let (out_tx, out_rx) = mpsc::channel::<OrderBook>(8192);
+    tokio::spawn(maintain_l2(rx, out_tx, rest));
 
-    let (tx_out, rx_out) = mpsc::channel::<OrderBook>(256);
-
-    // We need to extract the symbol from the topic for batch streams
-    let symbols_owned: Vec<Symbol> = symbols.to_vec();
-    let default_sym = symbols_owned
-        .first()
-        .cloned()
-        .unwrap_or_else(|| Symbol::new("", ""));
-
-    tokio::spawn(async move {
-        while let Some(msg) = recv_while_open(&mut rx, &tx_out).await {
-            // Extract symbol from topic: /spotMarket/level2Depth5:BTC-USDT
-            let sym = msg
-                .topic
-                .as_deref()
-                .and_then(|t| t.split(':').nth(1))
-                .map(kucoin_pair_to_unified)
-                .unwrap_or_else(|| default_sym.clone());
-
-            if let Some(data) = msg.data {
-                if let Ok(depth) = serde_json::from_value::<KucoinWsDepthData>(data) {
-                    let ob = depth.into_orderbook(sym);
-                    if tx_out.send(ob).await.is_err() {
-                        return;
-                    }
-                }
-            }
-        }
-    });
-
-    Ok(Box::pin(ReceiverStream::new(rx_out)))
+    Ok(Box::pin(ReceiverStream::new(out_rx)))
 }
 
 /// Stream real-time trades for multiple symbols over a single WS connection.
@@ -384,4 +387,600 @@ pub async fn stream_trades_batch(
     });
 
     Ok(Box::pin(ReceiverStream::new(rx_out)))
+}
+
+// ---------------------------------------------------------------------------
+// Maintain logic (/market/level2)
+// ---------------------------------------------------------------------------
+
+/// Сообщение `/market/level2`, разобранное для книги и буфера до снимка.
+struct L2Diff {
+    sequence_start: u64,
+    sequence_end: u64,
+    time: u64,
+    bids: Vec<L2Change>,
+    asks: Vec<L2Change>,
+}
+
+impl L2Diff {
+    fn from_update(update: &KucoinWsL2Update) -> Self {
+        Self {
+            sequence_start: update.sequence_start,
+            sequence_end: update.sequence_end,
+            time: update.time.unwrap_or(0),
+            bids: parse_l2_changes(&update.changes.bids),
+            asks: parse_l2_changes(&update.changes.asks),
+        }
+    }
+}
+
+/// Состояние одного символа в шарде.
+struct SymbolState {
+    book: LocalOrderBook,
+    /// Сообщения, накопленные пока ждём REST-снимок.
+    buffer: VecDeque<L2Diff>,
+    /// REST-снимок для текущего цикла уже запрошен.
+    bootstrap_in_flight: bool,
+    resync_count: u32,
+    /// Подряд проваленные bootstrap'ы с последнего успешного sync.
+    failed_bootstraps: u32,
+}
+
+impl SymbolState {
+    fn new() -> Self {
+        Self {
+            book: LocalOrderBook::with_max_per_side(TOP_LEVELS),
+            buffer: VecDeque::new(),
+            bootstrap_in_flight: false,
+            resync_count: 0,
+            failed_bootstraps: 0,
+        }
+    }
+}
+
+/// Результат REST-снимка, доставленный шарду.
+struct SnapshotMsg {
+    symbol: Symbol,
+    sequence: u64,
+    time: u64,
+    bids: Vec<(Decimal, Decimal)>,
+    asks: Vec<(Decimal, Decimal)>,
+}
+
+/// Итог применения сообщения к книге.
+enum L2Apply {
+    /// Сообщение целиком не новее книги.
+    Stale,
+    /// `sequenceStart` дальше `книга + 1` — сообщения пропущены.
+    Gap,
+    /// Применены изменения новее книги — только их и эмитим.
+    Applied { bids: Vec<Level>, asks: Vec<Level> },
+}
+
+/// Применяет сообщение к книге. Изменения с `sequence` не больше книжного
+/// уже в книге (снимок или перекрытое сообщение) — пропускаются; обе стороны
+/// делят одну нумерацию, внутри стороны применяем по возрастанию `sequence`.
+fn apply_l2(book: &mut LocalOrderBook, diff: &L2Diff) -> L2Apply {
+    let base = book.last_update_id;
+    if diff.sequence_end <= base {
+        return L2Apply::Stale;
+    }
+    if diff.sequence_start > base + 1 {
+        return L2Apply::Gap;
+    }
+    let fresh = |changes: &[L2Change]| -> Vec<Level> {
+        let mut fresh: Vec<&L2Change> = changes.iter().filter(|c| c.sequence > base).collect();
+        fresh.sort_by_key(|c| c.sequence);
+        fresh
+            .into_iter()
+            .map(|c| Level::new(c.price, c.size))
+            .collect()
+    };
+    let bids = fresh(&diff.bids);
+    let asks = fresh(&diff.asks);
+    book.apply_diff(
+        bids.iter().map(|l| (l.price, l.qty)),
+        asks.iter().map(|l| (l.price, l.qty)),
+        diff.sequence_end,
+    );
+    L2Apply::Applied { bids, asks }
+}
+
+/// Maintain loop одного WS-соединения: сообщения `/market/level2`, запросы
+/// и результаты REST-снимков, эмит `OrderBook`.
+async fn maintain_l2(
+    mut rx: mpsc::Receiver<KucoinWsMessage>,
+    out_tx: mpsc::Sender<OrderBook>,
+    rest: Arc<KucoinRest>,
+) {
+    let mut states: HashMap<Symbol, SymbolState> = HashMap::new();
+    let (snap_tx, mut snap_rx) = mpsc::channel::<SnapshotMsg>(256);
+    let (boot_tx, mut boot_rx) = mpsc::unbounded_channel::<Symbol>();
+
+    loop {
+        // biased: снимки и запросы раньше потока дельт — BTC шлёт сотни
+        // сообщений в секунду и иначе вытеснял бы применение снимков.
+        tokio::select! {
+            biased;
+            // Выход закрыт (потребитель бросил стрим) — шард выходит и
+            // дропает `rx`, WS-цикл закрывает соединение.
+            _ = out_tx.closed() => {
+                debug!("KuCoin Spot maintain shard: consumer dropped");
+                return;
+            }
+
+            Some(snap) = snap_rx.recv() => {
+                handle_snapshot(snap, &mut states, &out_tx).await;
+            }
+
+            Some(symbol) = boot_rx.recv() => {
+                spawn_bootstrap(symbol, rest.clone(), snap_tx.clone());
+            }
+
+            msg = rx.recv() => {
+                let Some(msg) = msg else {
+                    debug!("KuCoin Spot maintain shard: ws stream ended");
+                    return;
+                };
+                if msg.msg_type == "welcome" {
+                    resync_all(&mut states, &boot_tx);
+                    continue;
+                }
+                let Some(data) = msg.data else {
+                    continue;
+                };
+                match serde_json::from_value::<KucoinWsL2Update>(data) {
+                    Ok(update) => handle_l2_update(&update, &mut states, &out_tx, &boot_tx).await,
+                    Err(e) => debug!(error = %e, "kucoin spot level2 message ignored"),
+                }
+            }
+        }
+    }
+}
+
+fn buffer_diff(state: &mut SymbolState, diff: L2Diff) {
+    if state.buffer.len() >= MAX_BUFFER {
+        state.buffer.pop_front();
+    }
+    state.buffer.push_back(diff);
+}
+
+fn request_snapshot(
+    state: &mut SymbolState,
+    symbol: &Symbol,
+    boot_tx: &mpsc::UnboundedSender<Symbol>,
+) {
+    if state.bootstrap_in_flight {
+        return;
+    }
+    state.bootstrap_in_flight = true;
+    let _ = boot_tx.send(symbol.clone());
+}
+
+/// WS (пере)подключился: сообщения, пропущенные без связи, не придут, а
+/// тихая книга может не прислать нового и через минуту — все книги
+/// соединения пересинхронизируются REST-снимком сразу (эмит — diff против
+/// прежней книги).
+fn resync_all(states: &mut HashMap<Symbol, SymbolState>, boot_tx: &mpsc::UnboundedSender<Symbol>) {
+    let mut resynced = 0usize;
+    for (symbol, state) in states.iter_mut() {
+        state.buffer.clear();
+        if state.book.ready {
+            state.book.ready = false;
+            state.resync_count += 1;
+            resynced += 1;
+        }
+        request_snapshot(state, symbol, boot_tx);
+    }
+    if resynced > 0 {
+        info!(
+            books = resynced,
+            "KuCoin Spot level2: WS reconnected, re-syncing books from REST"
+        );
+    }
+}
+
+async fn handle_l2_update(
+    update: &KucoinWsL2Update,
+    states: &mut HashMap<Symbol, SymbolState>,
+    out_tx: &mpsc::Sender<OrderBook>,
+    boot_tx: &mpsc::UnboundedSender<Symbol>,
+) {
+    let symbol = kucoin_pair_to_unified(&update.symbol);
+    let diff = L2Diff::from_update(update);
+    let state = states
+        .entry(symbol.clone())
+        .or_insert_with(SymbolState::new);
+
+    if !state.book.ready {
+        buffer_diff(state, diff);
+        request_snapshot(state, &symbol, boot_tx);
+        return;
+    }
+
+    match apply_l2(&mut state.book, &diff) {
+        L2Apply::Stale => {}
+        L2Apply::Gap => {
+            state.resync_count += 1;
+            warn!(
+                symbol = %symbol,
+                local_seq = state.book.last_update_id,
+                event_start = diff.sequence_start,
+                event_end = diff.sequence_end,
+                resync_count = state.resync_count,
+                "KuCoin Spot: sequence gap, triggering re-sync"
+            );
+            state.book.ready = false;
+            state.buffer.clear();
+            state.buffer.push_back(diff);
+            request_snapshot(state, &symbol, boot_tx);
+        }
+        L2Apply::Applied { bids, asks } => {
+            if bids.is_empty() && asks.is_empty() {
+                return;
+            }
+            let ob = OrderBook {
+                exchange: EXCHANGE,
+                symbol,
+                bids,
+                asks,
+                timestamp_ms: diff.time,
+                sequence: Some(diff.sequence_end),
+            };
+            let _ = out_tx.send(ob).await;
+        }
+    }
+}
+
+async fn handle_snapshot(
+    snap: SnapshotMsg,
+    states: &mut HashMap<Symbol, SymbolState>,
+    out_tx: &mpsc::Sender<OrderBook>,
+) {
+    let Some(state) = states.get_mut(&snap.symbol) else {
+        return;
+    };
+    state.bootstrap_in_flight = false;
+    if state.book.ready {
+        return;
+    }
+    let prev_book = std::mem::take(&mut state.book);
+
+    let mut new_book = LocalOrderBook::with_max_per_side(TOP_LEVELS);
+    new_book.set_snapshot(
+        snap.bids.iter().copied(),
+        snap.asks.iter().copied(),
+        snap.sequence,
+    );
+
+    // Дренируем буфер: устаревшие сообщения отбрасываются, первое применимое
+    // перекрывает снимок, дальше цепочка без дыр (иначе — перезапрос).
+    let mut bootstrap_failed = false;
+    let mut last_event_time = snap.time;
+    while let Some(diff) = state.buffer.pop_front() {
+        match apply_l2(&mut new_book, &diff) {
+            L2Apply::Stale => {}
+            L2Apply::Gap => {
+                warn!(
+                    symbol = %snap.symbol,
+                    snap_seq = snap.sequence,
+                    local_seq = new_book.last_update_id,
+                    event_start = diff.sequence_start,
+                    "KuCoin Spot: snapshot does not stitch with buffered deltas, retrying"
+                );
+                bootstrap_failed = true;
+                break;
+            }
+            L2Apply::Applied { .. } => last_event_time = diff.time,
+        }
+    }
+
+    if bootstrap_failed {
+        state.failed_bootstraps += 1;
+        if state.failed_bootstraps == PURGE_AFTER_FAILURES && prev_book.last_update_id > 0 {
+            let empty = LocalOrderBook::with_max_per_side(TOP_LEVELS);
+            let (bids, asks) = empty.diff_against_prev(&prev_book, TOP_LEVELS);
+            if !bids.is_empty() || !asks.is_empty() {
+                warn!(
+                    symbol = %snap.symbol,
+                    failed = state.failed_bootstraps,
+                    "KuCoin Spot: purging stale book after repeated bootstrap failures"
+                );
+                let ob = OrderBook {
+                    exchange: EXCHANGE,
+                    symbol: snap.symbol.clone(),
+                    bids,
+                    asks,
+                    timestamp_ms: 0,
+                    sequence: Some(prev_book.last_update_id),
+                };
+                let _ = out_tx.send(ob).await;
+            }
+        }
+        // Книга остаётся не-ready, bootstrap перезапустит следующее сообщение.
+        state.book = prev_book;
+        state.buffer.clear();
+        return;
+    }
+
+    info!(
+        symbol = %snap.symbol,
+        levels_bids = new_book.bids.len(),
+        levels_asks = new_book.asks.len(),
+        sequence = new_book.last_update_id,
+        was_resync = prev_book.last_update_id > 0,
+        "KuCoin Spot: local book initialized"
+    );
+    state.book = new_book;
+    state.resync_count = 0;
+    state.failed_bootstraps = 0;
+
+    let ob = if prev_book.last_update_id > 0 {
+        let (bids, asks) = state.book.diff_against_prev(&prev_book, TOP_LEVELS);
+        OrderBook {
+            exchange: EXCHANGE,
+            symbol: snap.symbol,
+            bids,
+            asks,
+            timestamp_ms: last_event_time,
+            sequence: Some(state.book.last_update_id),
+        }
+    } else {
+        state
+            .book
+            .to_orderbook(EXCHANGE, snap.symbol, last_event_time, TOP_LEVELS)
+    };
+    let _ = out_tx.send(ob).await;
+}
+
+/// REST-снимок одного символа в фоне: через глобальный лимитер, с повтором.
+/// 429 (квота пула Spot) и прочие ошибки — экспоненциальный backoff.
+fn spawn_bootstrap(symbol: Symbol, rest: Arc<KucoinRest>, snap_tx: mpsc::Sender<SnapshotMsg>) {
+    tokio::spawn(async move {
+        let mut backoff = Duration::from_secs(1);
+        loop {
+            // Шард вышел — снимок больше некому применять.
+            if snap_tx.is_closed() {
+                return;
+            }
+            spot_limiter().acquire(SNAPSHOT_WEIGHT).await;
+            // Пока стояли в очереди лимитера, шард мог выйти — не тратим вес.
+            if snap_tx.is_closed() {
+                return;
+            }
+            match rest.full_orderbook(&symbol).await {
+                Ok(ob) => {
+                    let Some(sequence) = ob.sequence else {
+                        warn!(symbol = %symbol, "KuCoin Spot snapshot missing sequence, retrying");
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(Duration::from_secs(60));
+                        continue;
+                    };
+                    let _ = snap_tx
+                        .send(SnapshotMsg {
+                            symbol,
+                            sequence,
+                            time: ob.timestamp_ms,
+                            bids: ob.bids.iter().map(|l| (l.price, l.qty)).collect(),
+                            asks: ob.asks.iter().map(|l| (l.price, l.qty)).collect(),
+                        })
+                        .await;
+                    return;
+                }
+                Err(e) => {
+                    let rate_limited = matches!(e, GatewayError::Rest { status: Some(429), .. });
+                    warn!(
+                        symbol = %symbol,
+                        error = %e,
+                        rate_limited,
+                        backoff_ms = backoff.as_millis() as u64,
+                        "KuCoin Spot REST snapshot failed"
+                    );
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(60));
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod resync_tests {
+    //! Сшивка `/market/level2` с REST-снимком: первое сообщение перекрывает
+    //! снимок (`sequenceStart <= snapshot + 1`), внутри сообщения — только
+    //! изменения новее книги, дальше `sequenceStart == sequenceEnd + 1`.
+    use super::*;
+    use rust_decimal_macros::dec;
+    use serde_json::json;
+
+    const S0: u64 = 1000;
+
+    fn btc() -> Symbol {
+        Symbol::new("BTC", "USDT")
+    }
+
+    fn change(price: Decimal, size: Decimal, sequence: u64) -> L2Change {
+        L2Change {
+            price,
+            size,
+            sequence,
+        }
+    }
+
+    fn diff(start: u64, end: u64, asks: Vec<L2Change>) -> L2Diff {
+        L2Diff {
+            sequence_start: start,
+            sequence_end: end,
+            time: end,
+            bids: vec![],
+            asks,
+        }
+    }
+
+    fn update(start: u64, end: u64, asks: &[(&str, &str, u64)]) -> KucoinWsL2Update {
+        let asks: Vec<serde_json::Value> = asks
+            .iter()
+            .map(|(p, s, q)| json!([p, s, q.to_string()]))
+            .collect();
+        serde_json::from_value(json!({
+            "changes": {"asks": asks, "bids": []},
+            "sequenceStart": start,
+            "sequenceEnd": end,
+            "symbol": "BTC-USDT",
+            "time": 1797420784026u64
+        }))
+        .expect("level2 update parses")
+    }
+
+    fn snapshot(sequence: u64, asks: Vec<(Decimal, Decimal)>) -> SnapshotMsg {
+        SnapshotMsg {
+            symbol: btc(),
+            sequence,
+            time: 1,
+            bids: vec![(dec!(70), dec!(5))],
+            asks,
+        }
+    }
+
+    /// Шард с готовой книгой: снимок `S0` с асками 71×5 и 72×1.
+    async fn ready_states(out_tx: &mpsc::Sender<OrderBook>) -> HashMap<Symbol, SymbolState> {
+        let mut states = HashMap::from([(btc(), SymbolState::new())]);
+        handle_snapshot(
+            snapshot(S0, vec![(dec!(71), dec!(5)), (dec!(72), dec!(1))]),
+            &mut states,
+            out_tx,
+        )
+        .await;
+        assert!(states[&btc()].book.ready);
+        states
+    }
+
+    /// Буфер до снимка: старые сообщения отброшены, у перекрывающего
+    /// применены только изменения новее снимка, цепочка доиграна.
+    #[tokio::test]
+    async fn snapshot_stitches_buffer_and_skips_old_changes() {
+        let mut st = SymbolState::new();
+        st.buffer
+            .push_back(diff(990, 995, vec![change(dec!(71), dec!(1), 995)]));
+        st.buffer.push_back(diff(
+            998,
+            S0 + 2,
+            vec![
+                change(dec!(71), dec!(9), S0),
+                change(dec!(73), dec!(2), S0 + 2),
+            ],
+        ));
+        st.buffer
+            .push_back(diff(S0 + 3, S0 + 3, vec![change(dec!(72), dec!(0), S0 + 3)]));
+        let mut states = HashMap::from([(btc(), st)]);
+        let (out_tx, mut out_rx) = mpsc::channel::<OrderBook>(16);
+
+        handle_snapshot(
+            snapshot(S0, vec![(dec!(71), dec!(5)), (dec!(72), dec!(1))]),
+            &mut states,
+            &out_tx,
+        )
+        .await;
+
+        let book = &states[&btc()].book;
+        assert!(book.ready);
+        assert_eq!(book.last_update_id, S0 + 3);
+        assert_eq!(book.asks.get(&dec!(71)), Some(&dec!(5)), "изменение не новее снимка пропущено");
+        assert_eq!(book.asks.get(&dec!(73)), Some(&dec!(2)));
+        assert!(!book.asks.contains_key(&dec!(72)));
+        let initial = out_rx.try_recv().expect("initial top emitted");
+        assert_eq!(initial.asks.len(), 2);
+    }
+
+    /// Регрессия: дыра внутри буфера или снимок старше буфера не ложатся в
+    /// книгу — bootstrap проваливается и будет перезапрошен.
+    #[tokio::test]
+    async fn regression_unstitched_buffer_fails_bootstrap() {
+        let (out_tx, _out_rx) = mpsc::channel::<OrderBook>(16);
+
+        let mut hole = SymbolState::new();
+        hole.buffer.push_back(diff(998, S0 + 3, vec![]));
+        hole.buffer.push_back(diff(S0 + 8, S0 + 9, vec![]));
+        let mut states = HashMap::from([(btc(), hole)]);
+        handle_snapshot(snapshot(S0, vec![]), &mut states, &out_tx).await;
+        assert!(!states[&btc()].book.ready, "дыра внутри буфера легла в книгу");
+        assert_eq!(states[&btc()].failed_bootstraps, 1);
+
+        let mut too_old = SymbolState::new();
+        too_old.buffer.push_back(diff(S0 + 5, S0 + 6, vec![]));
+        let mut states = HashMap::from([(btc(), too_old)]);
+        handle_snapshot(snapshot(S0, vec![]), &mut states, &out_tx).await;
+        assert!(!states[&btc()].book.ready, "снимок старше буфера принят");
+    }
+
+    /// Регрессия: разрыв `sequenceStart` в живом потоке запрашивает один
+    /// REST-снимок и до него не эмитит; следующие сообщения буферизуются.
+    #[tokio::test]
+    async fn regression_live_gap_requests_snapshot_once() {
+        let (out_tx, mut out_rx) = mpsc::channel::<OrderBook>(16);
+        let (boot_tx, mut boot_rx) = mpsc::unbounded_channel::<Symbol>();
+        let mut states = ready_states(&out_tx).await;
+        out_rx.try_recv().expect("initial top");
+
+        handle_l2_update(&update(S0 + 1, S0 + 1, &[("71", "4", S0 + 1)]), &mut states, &out_tx, &boot_tx).await;
+        let live = out_rx.try_recv().expect("сшитая дельта эмитится");
+        assert_eq!(live.sequence, Some(S0 + 1));
+        assert!(boot_rx.try_recv().is_err());
+
+        handle_l2_update(&update(S0 + 5, S0 + 6, &[("71", "3", S0 + 6)]), &mut states, &out_tx, &boot_tx).await;
+        assert!(out_rx.try_recv().is_err(), "после разрыва книга не эмитится");
+        assert_eq!(boot_rx.try_recv().ok(), Some(btc()));
+        assert!(!states[&btc()].book.ready);
+
+        handle_l2_update(&update(S0 + 7, S0 + 7, &[("71", "2", S0 + 7)]), &mut states, &out_tx, &boot_tx).await;
+        assert!(boot_rx.try_recv().is_err(), "один снимок на цикл ресинка");
+        assert_eq!(states[&btc()].buffer.len(), 2);
+    }
+
+    /// Регрессия: ресинк эмитит diff против прежней книги — пропавший
+    /// уровень приходит с qty=0.
+    #[tokio::test]
+    async fn regression_resync_emits_diff_against_prev() {
+        let (out_tx, mut out_rx) = mpsc::channel::<OrderBook>(16);
+        let (boot_tx, _boot_rx) = mpsc::unbounded_channel::<Symbol>();
+        let mut states = ready_states(&out_tx).await;
+        out_rx.try_recv().expect("initial top");
+
+        handle_l2_update(&update(S0 + 5, S0 + 6, &[]), &mut states, &out_tx, &boot_tx).await;
+        handle_snapshot(snapshot(2000, vec![(dec!(71), dec!(3))]), &mut states, &out_tx).await;
+
+        let diff = out_rx.try_recv().expect("diff emitted");
+        let has = |p, q| diff.asks.iter().any(|l| l.price == p && l.qty == q);
+        assert!(has(dec!(71), dec!(3)));
+        assert!(has(dec!(72), dec!(0)), "пропавший уровень — qty=0");
+        assert!(diff.bids.is_empty(), "неизменный bid в diff не попадает");
+        assert_eq!(states[&btc()].book.last_update_id, 2000);
+    }
+
+    /// Регрессия: переподключение WS (новый `welcome`) — пропущенные без
+    /// связи дельты не придут, все готовые книги идут в ресинк сразу.
+    #[tokio::test]
+    async fn regression_reconnect_resyncs_ready_books() {
+        let (out_tx, _out_rx) = mpsc::channel::<OrderBook>(16);
+        let (boot_tx, mut boot_rx) = mpsc::unbounded_channel::<Symbol>();
+        let mut states = ready_states(&out_tx).await;
+
+        resync_all(&mut states, &boot_tx);
+        assert!(!states[&btc()].book.ready);
+        assert_eq!(boot_rx.try_recv().ok(), Some(btc()));
+        resync_all(&mut states, &boot_tx);
+        assert!(boot_rx.try_recv().is_err(), "снимок уже запрошен");
+    }
+
+    /// Переполненный буфер выбрасывает старейшие сообщения, а не новые:
+    /// снимок сшивается со свежими дельтами.
+    #[test]
+    fn full_buffer_drops_oldest() {
+        let mut st = SymbolState::new();
+        for seq in 1..=(MAX_BUFFER as u64 + 1) {
+            buffer_diff(&mut st, diff(seq, seq, vec![]));
+        }
+        assert_eq!(st.buffer.len(), MAX_BUFFER);
+        assert_eq!(st.buffer.front().map(|d| d.sequence_start), Some(2));
+    }
 }
