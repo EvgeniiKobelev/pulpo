@@ -38,6 +38,13 @@ const SNAPSHOT_WEIGHT: u32 = 3;
 /// Дальше пауза удваивается до `STALE_SNAPSHOT_RETRY_MAX`.
 const STALE_SNAPSHOT_RETRY: Duration = Duration::from_secs(1);
 const STALE_SNAPSHOT_RETRY_MAX: Duration = Duration::from_secs(8);
+/// Пауза перед снимками ресинка после переподключения WS: поток
+/// `/market/level2` нового соединения начинается через ≈0,5 с после
+/// `welcome` (проба K5 16.12.2026), а снимок из кэша REST старше его начала.
+/// Запрошенный сразу, он ложился в пустой буфер, и первая дельта давала
+/// `sequence gap`; с паузой буфер уже не пуст, и снимок проходит сшивкой
+/// или веткой «снимок старше буфера».
+const RESYNC_SNAPSHOT_DELAY: Duration = Duration::from_secs(1);
 /// KuCoin принимает до 100 символов в одном топике.
 const SYMBOLS_PER_TOPIC: usize = 100;
 
@@ -454,6 +461,13 @@ fn stale_snapshot_delay(n: u32) -> Duration {
     (STALE_SNAPSHOT_RETRY * 2u32.pow(doublings)).min(STALE_SNAPSHOT_RETRY_MAX)
 }
 
+/// Запрос REST-снимка символа и пауза перед ним.
+#[derive(Debug, PartialEq)]
+struct SnapshotRequest {
+    symbol: Symbol,
+    delay: Duration,
+}
+
 /// Результат REST-снимка, доставленный шарду.
 struct SnapshotMsg {
     symbol: Symbol,
@@ -528,7 +542,7 @@ async fn maintain_l2(
     // запрошенный в прошлом поколении, не знает пропущенного за обрыв.
     let mut epoch: u64 = 0;
     let (snap_tx, mut snap_rx) = mpsc::channel::<SnapshotMsg>(256);
-    let (boot_tx, mut boot_rx) = mpsc::unbounded_channel::<Symbol>();
+    let (boot_tx, mut boot_rx) = mpsc::unbounded_channel::<SnapshotRequest>();
 
     loop {
         // biased: снимки и запросы раньше потока дельт — BTC шлёт сотни
@@ -556,13 +570,13 @@ async fn maintain_l2(
                 }
             }
 
-            Some(symbol) = boot_rx.recv() => {
+            Some(request) = boot_rx.recv() => {
                 spawn_bootstrap(
-                    symbol,
+                    request.symbol,
                     source.clone(),
                     key_rejected.clone(),
                     epoch,
-                    Duration::ZERO,
+                    request.delay,
                     snap_tx.clone(),
                 );
             }
@@ -598,25 +612,30 @@ fn buffer_diff(state: &mut SymbolState, diff: L2Diff) {
 fn request_snapshot(
     state: &mut SymbolState,
     symbol: &Symbol,
-    boot_tx: &mpsc::UnboundedSender<Symbol>,
+    delay: Duration,
+    boot_tx: &mpsc::UnboundedSender<SnapshotRequest>,
 ) {
     if state.bootstrap_in_flight {
         return;
     }
     state.bootstrap_in_flight = true;
-    let _ = boot_tx.send(symbol.clone());
+    let _ = boot_tx.send(SnapshotRequest {
+        symbol: symbol.clone(),
+        delay,
+    });
 }
 
 /// WS (пере)подключился: сообщения, пропущенные без связи, не придут, а
 /// тихая книга может не прислать нового и через минуту — все книги
-/// соединения пересинхронизируются REST-снимком сразу (эмит — diff против
-/// прежней книги). Перезапрос — и книгам с бутстрапом в полёте: снимок,
+/// соединения пересинхронизируются REST-снимком через
+/// `RESYNC_SNAPSHOT_DELAY`, когда поток нового соединения уже идёт (эмит —
+/// diff против прежней книги). Перезапрос — и книгам с бутстрапом в полёте: снимок,
 /// запрошенный до обрыва, отбросит `handle_snapshot` по поколению
 /// соединения (`epoch` здесь растёт на единицу). Отвергнутый на прошлом
 /// соединении ключ пробуем снова.
 fn resync_all(
     states: &mut HashMap<Symbol, SymbolState>,
-    boot_tx: &mpsc::UnboundedSender<Symbol>,
+    boot_tx: &mpsc::UnboundedSender<SnapshotRequest>,
     key_rejected: &AtomicBool,
     epoch: &mut u64,
 ) {
@@ -632,7 +651,7 @@ fn resync_all(
         }
         state.bootstrap_in_flight = false;
         state.stale_snapshots = 0;
-        request_snapshot(state, symbol, boot_tx);
+        request_snapshot(state, symbol, RESYNC_SNAPSHOT_DELAY, boot_tx);
     }
     if resynced > 0 {
         info!(
@@ -646,7 +665,7 @@ async fn handle_l2_update(
     update: &KucoinWsL2Update,
     states: &mut HashMap<Symbol, SymbolState>,
     out_tx: &mpsc::Sender<OrderBook>,
-    boot_tx: &mpsc::UnboundedSender<Symbol>,
+    boot_tx: &mpsc::UnboundedSender<SnapshotRequest>,
 ) {
     let symbol = kucoin_pair_to_unified(&update.symbol);
     let diff = L2Diff::from_update(update);
@@ -656,7 +675,7 @@ async fn handle_l2_update(
 
     if !state.book.ready {
         buffer_diff(state, diff);
-        request_snapshot(state, &symbol, boot_tx);
+        request_snapshot(state, &symbol, Duration::ZERO, boot_tx);
         return;
     }
 
@@ -675,7 +694,7 @@ async fn handle_l2_update(
             state.book.ready = false;
             state.buffer.clear();
             state.buffer.push_back(diff);
-            request_snapshot(state, &symbol, boot_tx);
+            request_snapshot(state, &symbol, Duration::ZERO, boot_tx);
         }
         L2Apply::Applied { bids, asks } => {
             if bids.is_empty() && asks.is_empty() {
@@ -1012,6 +1031,13 @@ mod resync_tests {
         .expect("level2 update parses")
     }
 
+    fn request(delay: Duration) -> SnapshotRequest {
+        SnapshotRequest {
+            symbol: btc(),
+            delay,
+        }
+    }
+
     fn snapshot(sequence: u64, asks: Vec<(Decimal, Decimal)>) -> SnapshotMsg {
         SnapshotMsg {
             symbol: btc(),
@@ -1112,7 +1138,7 @@ mod resync_tests {
     #[tokio::test]
     async fn regression_snapshot_older_than_buffer_keeps_buffer() {
         let (out_tx, mut out_rx) = mpsc::channel::<OrderBook>(16);
-        let (boot_tx, mut boot_rx) = mpsc::unbounded_channel::<Symbol>();
+        let (boot_tx, mut boot_rx) = mpsc::unbounded_channel::<SnapshotRequest>();
         let mut st = SymbolState::new();
         st.bootstrap_in_flight = true;
         st.buffer.push_back(diff(
@@ -1164,6 +1190,92 @@ mod resync_tests {
         assert!(out_rx.try_recv().is_ok(), "книга эмитится");
     }
 
+    fn ws_message(json: serde_json::Value) -> KucoinWsMessage {
+        serde_json::from_value(json).expect("ws message parses")
+    }
+
+    fn ws_l2(start: u64, end: u64, asks: &[(&str, &str, u64)]) -> KucoinWsMessage {
+        let asks: Vec<serde_json::Value> = asks
+            .iter()
+            .map(|(p, s, q)| json!([p, s, q.to_string()]))
+            .collect();
+        ws_message(json!({
+            "type": "message",
+            "topic": "/market/level2:BTC-USDT",
+            "subject": "trade.l2update",
+            "data": {
+                "changes": {"asks": asks, "bids": []},
+                "sequenceStart": start,
+                "sequenceEnd": end,
+                "symbol": "BTC-USDT",
+                "time": 1797420784026u64
+            }
+        }))
+    }
+
+    /// Даёт отработать задачам шарда и бутстрапа, не двигая время.
+    async fn settle() {
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Регрессия: после переподключения снимок ресинка запрашивался сразу,
+    /// приходил раньше первой дельты нового соединения в пустой буфер, и
+    /// первая дельта давала `sequence gap` (проба K5: 4 книги из 10). Теперь
+    /// REST — не раньше `RESYNC_SNAPSHOT_DELAY`, к этому времени буфер не
+    /// пуст, и снимок старше его начала идёт веткой «снимок старше буфера»
+    /// (без эмита), а следующий сшивается.
+    #[tokio::test(start_paused = true)]
+    async fn regression_reconnect_snapshot_waits_for_new_stream() {
+        let fake = FakeRest::new(vec![
+            Ok(rest_book(S0)),
+            Ok(rest_book(S0)),
+            Ok(rest_book(S0 + 12)),
+        ]);
+        let (ws_tx, ws_rx) = mpsc::channel::<KucoinWsMessage>(16);
+        let (out_tx, mut out_rx) = mpsc::channel::<OrderBook>(64);
+        let shard = tokio::spawn(maintain_l2(ws_rx, out_tx, fake.clone()));
+        let welcome = || ws_message(json!({"id": "1", "type": "welcome"}));
+
+        ws_tx.send(welcome()).await.expect("shard alive");
+        ws_tx
+            .send(ws_l2(S0 + 1, S0 + 1, &[("71", "4", S0 + 1)]))
+            .await
+            .expect("shard alive");
+        settle().await;
+        assert_eq!(fake.calls(), (1, 0));
+        assert!(out_rx.try_recv().is_ok(), "книга холодного старта");
+
+        ws_tx.send(welcome()).await.expect("shard alive");
+        settle().await;
+        tokio::time::advance(RESYNC_SNAPSHOT_DELAY - Duration::from_millis(1)).await;
+        settle().await;
+        assert_eq!(fake.calls(), (1, 0), "снимок ресинка раньше паузы");
+
+        // Поток нового соединения начинается позже снимка + 1.
+        ws_tx
+            .send(ws_l2(S0 + 10, S0 + 11, &[("73", "2", S0 + 11)]))
+            .await
+            .expect("shard alive");
+        tokio::time::advance(Duration::from_millis(2)).await;
+        settle().await;
+        assert_eq!(fake.calls(), (2, 0));
+        assert!(
+            out_rx.try_recv().is_err(),
+            "снимок старше буфера не эмитится (а не ложится в пустой буфер)"
+        );
+
+        tokio::time::advance(STALE_SNAPSHOT_RETRY).await;
+        settle().await;
+        assert_eq!(fake.calls(), (3, 0));
+        let resync = out_rx.try_recv().expect("ресинк эмитится");
+        assert_eq!(resync.sequence, Some(S0 + 12));
+
+        drop(ws_tx);
+        shard.await.expect("shard exits");
+    }
+
     /// Повтор снимка после паузы уходит в REST не раньше паузы.
     #[tokio::test(start_paused = true)]
     async fn delayed_snapshot_waits_before_rest() {
@@ -1201,7 +1313,7 @@ mod resync_tests {
     #[tokio::test]
     async fn regression_live_gap_requests_snapshot_once() {
         let (out_tx, mut out_rx) = mpsc::channel::<OrderBook>(16);
-        let (boot_tx, mut boot_rx) = mpsc::unbounded_channel::<Symbol>();
+        let (boot_tx, mut boot_rx) = mpsc::unbounded_channel::<SnapshotRequest>();
         let mut states = ready_states(&out_tx).await;
         out_rx.try_recv().expect("initial top");
 
@@ -1227,7 +1339,7 @@ mod resync_tests {
             out_rx.try_recv().is_err(),
             "после разрыва книга не эмитится"
         );
-        assert_eq!(boot_rx.try_recv().ok(), Some(btc()));
+        assert_eq!(boot_rx.try_recv().ok(), Some(request(Duration::ZERO)));
         assert!(!states[&btc()].book.ready);
 
         handle_l2_update(
@@ -1247,7 +1359,7 @@ mod resync_tests {
     #[tokio::test]
     async fn regression_zero_price_change_moves_sequence_only() {
         let (out_tx, mut out_rx) = mpsc::channel::<OrderBook>(16);
-        let (boot_tx, mut boot_rx) = mpsc::unbounded_channel::<Symbol>();
+        let (boot_tx, mut boot_rx) = mpsc::unbounded_channel::<SnapshotRequest>();
         let mut states = ready_states(&out_tx).await;
         out_rx.try_recv().expect("initial top");
 
@@ -1298,7 +1410,7 @@ mod resync_tests {
     #[tokio::test]
     async fn regression_resync_after_purge_restores_consumer_book() {
         let (out_tx, mut out_rx) = mpsc::channel::<OrderBook>(64);
-        let (boot_tx, _boot_rx) = mpsc::unbounded_channel::<Symbol>();
+        let (boot_tx, _boot_rx) = mpsc::unbounded_channel::<SnapshotRequest>();
         let mut states = ready_states(&out_tx).await;
         let mut mirror = LocalOrderBook::new();
         drain_into(&mut mirror, &mut out_rx);
@@ -1335,7 +1447,7 @@ mod resync_tests {
     #[tokio::test]
     async fn regression_resync_emits_diff_against_prev() {
         let (out_tx, mut out_rx) = mpsc::channel::<OrderBook>(16);
-        let (boot_tx, _boot_rx) = mpsc::unbounded_channel::<Symbol>();
+        let (boot_tx, _boot_rx) = mpsc::unbounded_channel::<SnapshotRequest>();
         let mut states = ready_states(&out_tx).await;
         out_rx.try_recv().expect("initial top");
 
@@ -1361,14 +1473,18 @@ mod resync_tests {
     #[tokio::test]
     async fn regression_reconnect_resyncs_ready_books() {
         let (out_tx, _out_rx) = mpsc::channel::<OrderBook>(16);
-        let (boot_tx, mut boot_rx) = mpsc::unbounded_channel::<Symbol>();
+        let (boot_tx, mut boot_rx) = mpsc::unbounded_channel::<SnapshotRequest>();
         let mut states = ready_states(&out_tx).await;
         let key_rejected = AtomicBool::new(false);
         let mut epoch = 0;
 
         resync_all(&mut states, &boot_tx, &key_rejected, &mut epoch);
         assert!(!states[&btc()].book.ready);
-        assert_eq!(boot_rx.try_recv().ok(), Some(btc()));
+        assert_eq!(
+            boot_rx.try_recv().ok(),
+            Some(request(RESYNC_SNAPSHOT_DELAY)),
+            "снимок ресинка — после паузы на старт потока нового соединения"
+        );
         assert!(boot_rx.try_recv().is_err(), "один запрос на книгу");
     }
 
@@ -1379,7 +1495,7 @@ mod resync_tests {
     #[tokio::test]
     async fn regression_snapshot_from_previous_connection_is_dropped() {
         let (out_tx, mut out_rx) = mpsc::channel::<OrderBook>(16);
-        let (boot_tx, mut boot_rx) = mpsc::unbounded_channel::<Symbol>();
+        let (boot_tx, mut boot_rx) = mpsc::unbounded_channel::<SnapshotRequest>();
         let mut states = ready_states(&out_tx).await;
         out_rx.try_recv().expect("initial top");
         let key_rejected = AtomicBool::new(false);
@@ -1387,14 +1503,14 @@ mod resync_tests {
 
         // Разрыв в соединении 0 — снимок запрошен и в полёте.
         handle_l2_update(&update(S0 + 5, S0 + 6, &[]), &mut states, &out_tx, &boot_tx).await;
-        assert_eq!(boot_rx.try_recv().ok(), Some(btc()));
+        assert_eq!(boot_rx.try_recv().ok(), Some(request(Duration::ZERO)));
 
         // Переподключение (соединение 1): книгу перезапрашиваем, хоть снимок и в полёте.
         resync_all(&mut states, &boot_tx, &key_rejected, &mut epoch);
         assert_eq!(epoch, 1, "новое соединение — новое поколение");
         assert_eq!(
             boot_rx.try_recv().ok(),
-            Some(btc()),
+            Some(request(RESYNC_SNAPSHOT_DELAY)),
             "перезапрос для нового соединения"
         );
 
@@ -1527,7 +1643,7 @@ mod resync_tests {
         .await;
         assert_eq!(fake.calls(), (1, 2), "на том же соединении ключ не пробуем");
 
-        let (boot_tx, _boot_rx) = mpsc::unbounded_channel::<Symbol>();
+        let (boot_tx, _boot_rx) = mpsc::unbounded_channel::<SnapshotRequest>();
         resync_all(&mut states, &boot_tx, &key_rejected, &mut 0);
         assert!(
             !key_rejected.load(Ordering::Relaxed),
