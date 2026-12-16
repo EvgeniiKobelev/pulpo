@@ -26,13 +26,16 @@ impl BitgetFuturesRest {
     /// All Bitget V2 responses are wrapped in `{"code":"00000","msg":"success","data":{...}}`.
     /// We check the HTTP status first, then parse the wrapper, then check `code == "00000"`.
     async fn fetch<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T> {
-        let resp = self.client.get(url).send().await.map_err(|e| {
-            GatewayError::Rest {
+        let resp = self
+            .client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| GatewayError::Rest {
                 exchange: ExchangeId::BitgetFutures,
                 message: e.to_string(),
                 status: None,
-            }
-        })?;
+            })?;
 
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
@@ -44,11 +47,9 @@ impl BitgetFuturesRest {
             });
         }
 
-        let wrapper: BitgetResponse<T> = resp.json().await.map_err(|e| {
-            GatewayError::Parse {
-                exchange: ExchangeId::BitgetFutures,
-                message: e.to_string(),
-            }
+        let wrapper: BitgetResponse<T> = resp.json().await.map_err(|e| GatewayError::Parse {
+            exchange: ExchangeId::BitgetFutures,
+            message: e.to_string(),
         })?;
 
         if wrapper.code != "00000" {
@@ -175,11 +176,11 @@ impl BitgetFuturesRest {
             self.base_url, raw
         );
         let result: BitgetOpenInterestData = self.fetch(&url).await?;
-        result.into_open_interest().ok_or_else(|| {
-            GatewayError::SymbolNotFound {
+        result
+            .into_open_interest()
+            .ok_or_else(|| GatewayError::SymbolNotFound {
                 exchange: ExchangeId::BitgetFutures,
                 symbol: symbol.to_string(),
-            }
-        })
+            })
     }
 }

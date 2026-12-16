@@ -324,10 +324,8 @@ impl BitgetMixWsOrderBook {
 pub fn parse_book_levels(raw: &[[serde_json::Value; 2]]) -> Vec<(Decimal, Decimal)> {
     raw.iter()
         .filter_map(|pair| {
-            let price = json_value_to_str(&pair[0])
-                .and_then(|s| Decimal::from_str(&s).ok())?;
-            let qty = json_value_to_str(&pair[1])
-                .and_then(|s| Decimal::from_str(&s).ok())?;
+            let price = json_value_to_str(&pair[0]).and_then(|s| Decimal::from_str(&s).ok())?;
+            let qty = json_value_to_str(&pair[1]).and_then(|s| Decimal::from_str(&s).ok())?;
             Some((price, qty))
         })
         .collect()

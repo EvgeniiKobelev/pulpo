@@ -73,12 +73,13 @@ async fn subscribe_and_stream_inner(
     periodic_resub: bool,
     mut resub_rx: Option<mpsc::UnboundedReceiver<serde_json::Value>>,
 ) -> Result<BoxStream<serde_json::Value>> {
-    let (ws_stream, _) = connect_timeout(connect_async(WS_URL))
-        .await
-        .map_err(|e| GatewayError::WebSocket {
-            exchange: ExchangeId::BitgetSpot,
-            message: e.to_string(),
-        })?;
+    let (ws_stream, _) =
+        connect_timeout(connect_async(WS_URL))
+            .await
+            .map_err(|e| GatewayError::WebSocket {
+                exchange: ExchangeId::BitgetSpot,
+                message: e.to_string(),
+            })?;
 
     let (mut write, read) = ws_stream.split();
 
@@ -674,9 +675,15 @@ mod gap_tests {
         }
 
         async fn feed(&mut self, ev: serde_json::Value) {
-            handle_ws_event(&ev, &mut self.states, &self.out_tx, &self.resub_tx, self.now)
-                .await
-                .expect("books event parses");
+            handle_ws_event(
+                &ev,
+                &mut self.states,
+                &self.out_tx,
+                &self.resub_tx,
+                self.now,
+            )
+            .await
+            .expect("books event parses");
         }
 
         fn emitted(&mut self) -> Vec<OrderBook> {
@@ -704,14 +711,19 @@ mod gap_tests {
         assert_eq!(h.emitted().len(), 2);
         assert!(h.resubs().is_empty());
 
-        h.feed(books("update", S0 + 5, S0 + 4, &[("4.78", "11")])).await;
+        h.feed(books("update", S0 + 5, S0 + 4, &[("4.78", "11")]))
+            .await;
         assert!(h.emitted().is_empty(), "после разрыва книга не эмитится");
         assert_eq!(h.resubs(), vec![sub_arg("books", INST)]);
         assert!(!h.state().book.ready);
 
-        h.feed(books("update", S0 + 6, S0 + 5, &[("4.78", "12")])).await;
+        h.feed(books("update", S0 + 6, S0 + 5, &[("4.78", "12")]))
+            .await;
         assert!(h.emitted().is_empty());
-        assert!(h.resubs().is_empty(), "одна переподписка на символ, пока ждём снапшот");
+        assert!(
+            h.resubs().is_empty(),
+            "одна переподписка на символ, пока ждём снапшот"
+        );
     }
 
     /// Регрессия: после разрыва снапшот переподписки исправляет книгу, и
@@ -722,7 +734,8 @@ mod gap_tests {
     async fn regression_resubscribe_snapshot_continues_chain() {
         let mut h = Harness::new();
         h.feed(books("snapshot", S0, 0, &[("4.77", "12827")])).await;
-        h.feed(books("update", S0 + 5, S0 + 4, &[("4.78", "11")])).await;
+        h.feed(books("update", S0 + 5, S0 + 4, &[("4.78", "11")]))
+            .await;
         h.emitted();
         h.resubs();
 
@@ -730,11 +743,15 @@ mod gap_tests {
         h.feed(books("snapshot", s2, 0, &[("4.77", "264")])).await;
         let diff = h.emitted();
         assert_eq!(diff.len(), 1);
-        assert!(diff[0].asks.iter().any(|l| l.price == dec!(4.77) && l.qty == dec!(264)));
+        assert!(diff[0]
+            .asks
+            .iter()
+            .any(|l| l.price == dec!(4.77) && l.qty == dec!(264)));
         assert!(h.state().book.ready);
         assert!(h.state().resub.is_none());
 
-        h.feed(books("update", s2 + 1, s2, &[("4.77", "300")])).await;
+        h.feed(books("update", s2 + 1, s2, &[("4.77", "300")]))
+            .await;
         let live = h.emitted();
         assert_eq!(live.len(), 1, "дельта после снапшота эмитится");
         assert_eq!(live[0].sequence, Some(s2 + 1));
@@ -748,7 +765,8 @@ mod gap_tests {
         let mut h = Harness::new();
         let t0 = h.now;
         h.feed(books("snapshot", S0, 0, &[("4.77", "264")])).await;
-        h.feed(books("update", S0 + 5, S0 + 4, &[("4.78", "11")])).await;
+        h.feed(books("update", S0 + 5, S0 + 4, &[("4.78", "11")]))
+            .await;
         assert_eq!(h.resubs().len(), 1);
 
         retry_stale_resubs(&mut h.states, &h.resub_tx, t0 + Duration::from_secs(5));
@@ -760,7 +778,8 @@ mod gap_tests {
         retry_stale_resubs(&mut h.states, &h.resub_tx, t0 + Duration::from_secs(30));
         assert_eq!(h.resubs().len(), 1);
 
-        h.feed(books("snapshot", S0 + 40, 0, &[("4.77", "264")])).await;
+        h.feed(books("snapshot", S0 + 40, 0, &[("4.77", "264")]))
+            .await;
         retry_stale_resubs(&mut h.states, &h.resub_tx, t0 + Duration::from_secs(300));
         assert!(h.resubs().is_empty(), "снапшот снял ожидание");
     }
