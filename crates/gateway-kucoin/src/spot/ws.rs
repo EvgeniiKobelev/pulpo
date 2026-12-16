@@ -874,7 +874,13 @@ async fn bootstrap_snapshot(
                 }
             }
             Err(e) => {
-                let rate_limited = matches!(e, GatewayError::Rest { status: Some(429), .. });
+                let rate_limited = matches!(
+                    e,
+                    GatewayError::Rest {
+                        status: Some(429),
+                        ..
+                    }
+                );
                 warn!(
                     symbol = %symbol,
                     error = %e,
@@ -956,7 +962,8 @@ mod resync_tests {
             &mut states,
             out_tx,
             0,
-        ).await;
+        )
+        .await;
         assert!(states[&btc()].book.ready);
         states
     }
@@ -976,8 +983,11 @@ mod resync_tests {
                 change(dec!(73), dec!(2), S0 + 2),
             ],
         ));
-        st.buffer
-            .push_back(diff(S0 + 3, S0 + 3, vec![change(dec!(72), dec!(0), S0 + 3)]));
+        st.buffer.push_back(diff(
+            S0 + 3,
+            S0 + 3,
+            vec![change(dec!(72), dec!(0), S0 + 3)],
+        ));
         let mut states = HashMap::from([(btc(), st)]);
         let (out_tx, mut out_rx) = mpsc::channel::<OrderBook>(16);
 
@@ -986,12 +996,17 @@ mod resync_tests {
             &mut states,
             &out_tx,
             0,
-        ).await;
+        )
+        .await;
 
         let book = &states[&btc()].book;
         assert!(book.ready);
         assert_eq!(book.last_update_id, S0 + 3);
-        assert_eq!(book.asks.get(&dec!(71)), Some(&dec!(5)), "изменение не новее снимка пропущено");
+        assert_eq!(
+            book.asks.get(&dec!(71)),
+            Some(&dec!(5)),
+            "изменение не новее снимка пропущено"
+        );
         assert_eq!(book.asks.get(&dec!(73)), Some(&dec!(2)));
         assert!(!book.asks.contains_key(&dec!(72)));
         let initial = out_rx.try_recv().expect("initial top emitted");
@@ -1009,7 +1024,10 @@ mod resync_tests {
         hole.buffer.push_back(diff(S0 + 8, S0 + 9, vec![]));
         let mut states = HashMap::from([(btc(), hole)]);
         handle_snapshot(snapshot(S0, vec![]), &mut states, &out_tx, 0).await;
-        assert!(!states[&btc()].book.ready, "дыра внутри буфера легла в книгу");
+        assert!(
+            !states[&btc()].book.ready,
+            "дыра внутри буфера легла в книгу"
+        );
         assert_eq!(states[&btc()].failed_bootstraps, 1);
 
         let mut too_old = SymbolState::new();
@@ -1028,17 +1046,38 @@ mod resync_tests {
         let mut states = ready_states(&out_tx).await;
         out_rx.try_recv().expect("initial top");
 
-        handle_l2_update(&update(S0 + 1, S0 + 1, &[("71", "4", S0 + 1)]), &mut states, &out_tx, &boot_tx).await;
+        handle_l2_update(
+            &update(S0 + 1, S0 + 1, &[("71", "4", S0 + 1)]),
+            &mut states,
+            &out_tx,
+            &boot_tx,
+        )
+        .await;
         let live = out_rx.try_recv().expect("сшитая дельта эмитится");
         assert_eq!(live.sequence, Some(S0 + 1));
         assert!(boot_rx.try_recv().is_err());
 
-        handle_l2_update(&update(S0 + 5, S0 + 6, &[("71", "3", S0 + 6)]), &mut states, &out_tx, &boot_tx).await;
-        assert!(out_rx.try_recv().is_err(), "после разрыва книга не эмитится");
+        handle_l2_update(
+            &update(S0 + 5, S0 + 6, &[("71", "3", S0 + 6)]),
+            &mut states,
+            &out_tx,
+            &boot_tx,
+        )
+        .await;
+        assert!(
+            out_rx.try_recv().is_err(),
+            "после разрыва книга не эмитится"
+        );
         assert_eq!(boot_rx.try_recv().ok(), Some(btc()));
         assert!(!states[&btc()].book.ready);
 
-        handle_l2_update(&update(S0 + 7, S0 + 7, &[("71", "2", S0 + 7)]), &mut states, &out_tx, &boot_tx).await;
+        handle_l2_update(
+            &update(S0 + 7, S0 + 7, &[("71", "2", S0 + 7)]),
+            &mut states,
+            &out_tx,
+            &boot_tx,
+        )
+        .await;
         assert!(boot_rx.try_recv().is_err(), "один снимок на цикл ресинка");
         assert_eq!(states[&btc()].buffer.len(), 2);
     }
@@ -1061,7 +1100,10 @@ mod resync_tests {
         )
         .await;
         let book = &states[&btc()].book;
-        assert!(!book.asks.contains_key(&Decimal::ZERO), "уровень с ценой 0 в книге");
+        assert!(
+            !book.asks.contains_key(&Decimal::ZERO),
+            "уровень с ценой 0 в книге"
+        );
         assert_eq!(book.asks.keys().next(), Some(&dec!(71)), "книга скрещена");
         assert_eq!(book.last_update_id, S0 + 1, "sequence сдвинут");
         assert!(out_rx.try_recv().is_err(), "цена 0 не эмитится");
@@ -1088,7 +1130,13 @@ mod resync_tests {
         out_rx.try_recv().expect("initial top");
 
         handle_l2_update(&update(S0 + 5, S0 + 6, &[]), &mut states, &out_tx, &boot_tx).await;
-        handle_snapshot(snapshot(2000, vec![(dec!(71), dec!(3))]), &mut states, &out_tx, 0).await;
+        handle_snapshot(
+            snapshot(2000, vec![(dec!(71), dec!(3))]),
+            &mut states,
+            &out_tx,
+            0,
+        )
+        .await;
 
         let diff = out_rx.try_recv().expect("diff emitted");
         let has = |p, q| diff.asks.iter().any(|l| l.price == p && l.qty == q);
@@ -1131,21 +1179,34 @@ mod resync_tests {
 
         // Переподключение (соединение 1): книгу перезапрашиваем, хоть снимок и в полёте.
         resync_all(&mut states, &boot_tx, &key_rejected);
-        assert_eq!(boot_rx.try_recv().ok(), Some(btc()), "перезапрос для нового соединения");
+        assert_eq!(
+            boot_rx.try_recv().ok(),
+            Some(btc()),
+            "перезапрос для нового соединения"
+        );
 
         let mut stale = snapshot(1500, vec![(dec!(71), dec!(9))]);
         stale.epoch = 0;
         handle_snapshot(stale, &mut states, &out_tx, 1).await;
-        assert!(!states[&btc()].book.ready, "снимок прошлого соединения применён");
+        assert!(
+            !states[&btc()].book.ready,
+            "снимок прошлого соединения применён"
+        );
         assert!(out_rx.try_recv().is_err());
-        assert!(states[&btc()].bootstrap_in_flight, "запрос нового соединения в полёте");
+        assert!(
+            states[&btc()].bootstrap_in_flight,
+            "запрос нового соединения в полёте"
+        );
 
         let mut fresh = snapshot(2000, vec![(dec!(71), dec!(3))]);
         fresh.epoch = 1;
         handle_snapshot(fresh, &mut states, &out_tx, 1).await;
         assert!(states[&btc()].book.ready);
         assert_eq!(states[&btc()].book.last_update_id, 2000);
-        assert!(out_rx.try_recv().is_ok(), "снимок нового соединения эмитится");
+        assert!(
+            out_rx.try_recv().is_ok(),
+            "снимок нового соединения эмитится"
+        );
     }
 
     /// Фейковый REST: ответы полного стакана по очереди (дальше — успех),
@@ -1215,14 +1276,24 @@ mod resync_tests {
         let key_rejected = Arc::new(AtomicBool::new(false));
         let (snap_tx, mut snap_rx) = mpsc::channel::<SnapshotMsg>(4);
 
-        bootstrap_snapshot(btc(), fake.clone(), key_rejected.clone(), 0, snap_tx.clone()).await;
+        bootstrap_snapshot(
+            btc(),
+            fake.clone(),
+            key_rejected.clone(),
+            0,
+            snap_tx.clone(),
+        )
+        .await;
         let snap = snap_rx.try_recv().expect("публичный снимок доставлен");
         assert_eq!(fake.calls(), (1, 1));
         assert!(key_rejected.load(Ordering::Relaxed));
 
         let mut st = SymbolState::new();
-        st.buffer
-            .push_back(diff(S0 + 1, S0 + 1, vec![change(dec!(73), dec!(2), S0 + 1)]));
+        st.buffer.push_back(diff(
+            S0 + 1,
+            S0 + 1,
+            vec![change(dec!(73), dec!(2), S0 + 1)],
+        ));
         let mut states = HashMap::from([(btc(), st)]);
         let (out_tx, mut out_rx) = mpsc::channel::<OrderBook>(16);
         handle_snapshot(snap, &mut states, &out_tx, 0).await;
@@ -1231,12 +1302,22 @@ mod resync_tests {
         let initial = out_rx.try_recv().expect("книга эмитится");
         assert_eq!(initial.asks.len(), 2);
 
-        bootstrap_snapshot(btc(), fake.clone(), key_rejected.clone(), 0, snap_tx.clone()).await;
+        bootstrap_snapshot(
+            btc(),
+            fake.clone(),
+            key_rejected.clone(),
+            0,
+            snap_tx.clone(),
+        )
+        .await;
         assert_eq!(fake.calls(), (1, 2), "на том же соединении ключ не пробуем");
 
         let (boot_tx, _boot_rx) = mpsc::unbounded_channel::<Symbol>();
         resync_all(&mut states, &boot_tx, &key_rejected);
-        assert!(!key_rejected.load(Ordering::Relaxed), "новое соединение — снова ключ");
+        assert!(
+            !key_rejected.load(Ordering::Relaxed),
+            "новое соединение — снова ключ"
+        );
         bootstrap_snapshot(btc(), fake.clone(), key_rejected.clone(), 0, snap_tx).await;
         assert_eq!(fake.calls(), (2, 2));
     }
@@ -1256,7 +1337,11 @@ mod resync_tests {
         bootstrap_snapshot(btc(), fake.clone(), key_rejected.clone(), 0, snap_tx).await;
         let snap = snap_rx.try_recv().expect("снимок после повтора");
         assert_eq!(snap.sequence, S0);
-        assert_eq!(fake.calls(), (2, 0), "повтор полным стаканом, без публичного");
+        assert_eq!(
+            fake.calls(),
+            (2, 0),
+            "повтор полным стаканом, без публичного"
+        );
         assert!(!key_rejected.load(Ordering::Relaxed));
     }
 

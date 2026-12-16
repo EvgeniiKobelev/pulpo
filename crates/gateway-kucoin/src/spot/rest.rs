@@ -41,7 +41,8 @@ struct ApiCredentials {
 
 impl ApiCredentials {
     fn from_config(config: &ExchangeConfig) -> Option<Self> {
-        let non_empty = |v: &Option<String>| v.as_deref().filter(|s| !s.is_empty()).map(String::from);
+        let non_empty =
+            |v: &Option<String>| v.as_deref().filter(|s| !s.is_empty()).map(String::from);
         Some(Self {
             key: non_empty(&config.api_key)?,
             secret: non_empty(&config.api_secret)?,
@@ -104,12 +105,10 @@ impl KucoinRest {
     }
 
     async fn send<T: serde::de::DeserializeOwned>(&self, request: RequestBuilder) -> Result<T> {
-        let resp = request.send().await.map_err(|e| {
-            GatewayError::Rest {
-                exchange: EXCHANGE,
-                message: e.to_string(),
-                status: e.status().map(|s| s.as_u16()),
-            }
+        let resp = request.send().await.map_err(|e| GatewayError::Rest {
+            exchange: EXCHANGE,
+            message: e.to_string(),
+            status: e.status().map(|s| s.as_u16()),
         })?;
 
         if !resp.status().is_success() {
@@ -358,11 +357,17 @@ mod tests {
         assert!(matches!(ip, GatewayError::Auth { .. }));
         assert!(matches!(
             http_error(429, r#"{"code":"429000","msg":"Too Many Requests"}"#),
-            GatewayError::Rest { status: Some(429), .. }
+            GatewayError::Rest {
+                status: Some(429),
+                ..
+            }
         ));
         assert!(matches!(
             http_error(502, "<html>Bad Gateway</html>"),
-            GatewayError::Rest { status: Some(502), .. }
+            GatewayError::Rest {
+                status: Some(502),
+                ..
+            }
         ));
     }
 

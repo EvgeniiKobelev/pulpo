@@ -44,7 +44,9 @@ impl WeightLimiter {
             let wait = {
                 let mut state = self.state.lock().await;
                 let now = Instant::now();
-                let elapsed = now.saturating_duration_since(state.last_refill).as_secs_f64();
+                let elapsed = now
+                    .saturating_duration_since(state.last_refill)
+                    .as_secs_f64();
                 state.tokens = (state.tokens + elapsed * self.rate_per_sec).min(self.capacity);
                 state.last_refill = now;
 

@@ -145,7 +145,11 @@ async fn main() -> anyhow::Result<()> {
     println!(
         "Subscribed {} symbols for {duration:?}, snapshots: {}",
         symbols.len(),
-        if keyed { "full book by API key" } else { "public level2_100" }
+        if keyed {
+            "full book by API key"
+        } else {
+            "public level2_100"
+        }
     );
 
     let mut books: BTreeMap<String, BookStats> = BTreeMap::new();

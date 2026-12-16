@@ -773,8 +773,7 @@ async fn handle_ws_event(
     now: Instant,
 ) -> std::result::Result<(), &'static str> {
     let result = json.get("result").ok_or("no result")?;
-    let raw: GateWsObuResult =
-        serde_json::from_value(result.clone()).map_err(|_| "parse obu")?;
+    let raw: GateWsObuResult = serde_json::from_value(result.clone()).map_err(|_| "parse obu")?;
     let symbol = raw.symbol().ok_or("bad stream name")?;
 
     let bids = parse_levels(&raw.b);
@@ -948,9 +947,15 @@ mod gap_tests {
         }
 
         async fn feed(&mut self, ev: serde_json::Value) {
-            handle_ws_event(&ev, &mut self.states, &self.out_tx, &self.resub_tx, self.now)
-                .await
-                .expect("obu event parses");
+            handle_ws_event(
+                &ev,
+                &mut self.states,
+                &self.out_tx,
+                &self.resub_tx,
+                self.now,
+            )
+            .await
+            .expect("obu event parses");
         }
 
         fn emitted(&mut self) -> Vec<OrderBook> {
@@ -1006,7 +1011,10 @@ mod gap_tests {
 
         h.feed(delta(U0 + 7, U0 + 8, &[("4.78", "12")])).await;
         assert!(h.emitted().is_empty());
-        assert!(h.resubs().is_empty(), "одна переподписка на поток, пока ждём снимок");
+        assert!(
+            h.resubs().is_empty(),
+            "одна переподписка на поток, пока ждём снимок"
+        );
     }
 
     /// Регрессия: повторный полный снимок после разрыва эмитит diff против
