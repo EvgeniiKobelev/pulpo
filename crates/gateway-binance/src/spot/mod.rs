@@ -83,7 +83,11 @@ impl Exchange for BinanceSpot {
     }
 
     async fn stream_orderbooks_batch(&self, symbols: &[Symbol]) -> Result<BoxStream<OrderBook>> {
-        ws::stream_orderbooks_combined(&self.config, symbols, self.snapshot_depth).await
+        Ok(books_only(self.stream_orderbook_events_batch(symbols).await?))
+    }
+
+    async fn stream_orderbook_events_batch(&self, symbols: &[Symbol]) -> Result<BoxStream<BookEvent>> {
+        ws::stream_orderbook_events_combined(&self.config, symbols, self.snapshot_depth).await
     }
 
     async fn stream_trades_batch(&self, symbols: &[Symbol]) -> Result<BoxStream<Trade>> {
