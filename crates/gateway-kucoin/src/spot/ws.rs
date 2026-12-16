@@ -740,7 +740,7 @@ async fn handle_snapshot(
             return Some(delay);
         }
     }
-    let prev_book = std::mem::take(&mut state.book);
+    let mut prev_book = std::mem::take(&mut state.book);
 
     let mut new_book = LocalOrderBook::with_max_per_side(TOP_LEVELS);
     new_book.set_snapshot(
@@ -774,7 +774,7 @@ async fn handle_snapshot(
     if bootstrap_failed {
         state.failed_bootstraps += 1;
         if state.failed_bootstraps == PURGE_AFTER_FAILURES && prev_book.last_update_id > 0 {
-            let empty = LocalOrderBook::with_max_per_side(TOP_LEVELS);
+            let mut empty = LocalOrderBook::with_max_per_side(TOP_LEVELS);
             let (bids, asks) = empty.diff_against_prev(&prev_book, TOP_LEVELS);
             if !bids.is_empty() || !asks.is_empty() {
                 warn!(
@@ -792,6 +792,13 @@ async fn handle_snapshot(
                 };
                 let _ = out_tx.send(ob).await;
             }
+            // Потребитель книгу снял — книга гейтвея тоже пуста, но с прежним
+            // номером: следующий успешный снимок пойдёт веткой ресинка, и
+            // diff против пустой книги пришлёт её целиком. Иначе ресинк против
+            // прежней книги прислал бы только разницу, и неизменные уровни у
+            // потребителя так и не вернулись бы.
+            empty.last_update_id = prev_book.last_update_id;
+            prev_book = empty;
         }
         // Книга остаётся не-ready, bootstrap перезапустит следующее сообщение.
         state.book = prev_book;
@@ -1270,6 +1277,57 @@ mod resync_tests {
         assert!(boot_rx.try_recv().is_err(), "разрыва нет");
         let live = out_rx.try_recv().expect("следующее изменение эмитится");
         assert_eq!(live.sequence, Some(S0 + 2));
+    }
+
+    /// Зеркало потребителя: применяет все эмиты гейтвея как дифы.
+    fn drain_into(mirror: &mut LocalOrderBook, out_rx: &mut mpsc::Receiver<OrderBook>) {
+        while let Ok(ob) = out_rx.try_recv() {
+            mirror.apply_diff(
+                ob.bids.iter().map(|l| (l.price, l.qty)),
+                ob.asks.iter().map(|l| (l.price, l.qty)),
+                ob.sequence.unwrap_or(0),
+            );
+        }
+    }
+
+    /// Регрессия: после purge (три несшитых снимка подряд) потребитель снял
+    /// книгу, а гейтвей держал прежнюю, и успешный ресинк присылал только
+    /// разницу — неизменные уровни у потребителя не возвращались. После
+    /// purge и ресинка зеркало потребителя совпадает с книгой гейтвея, в
+    /// том числе когда книга на бирже не изменилась.
+    #[tokio::test]
+    async fn regression_resync_after_purge_restores_consumer_book() {
+        let (out_tx, mut out_rx) = mpsc::channel::<OrderBook>(64);
+        let (boot_tx, _boot_rx) = mpsc::unbounded_channel::<Symbol>();
+        let mut states = ready_states(&out_tx).await;
+        let mut mirror = LocalOrderBook::new();
+        drain_into(&mut mirror, &mut out_rx);
+
+        handle_l2_update(&update(S0 + 5, S0 + 6, &[]), &mut states, &out_tx, &boot_tx).await;
+        let same_book = || vec![(dec!(71), dec!(5)), (dec!(72), dec!(1))];
+        for _ in 0..PURGE_AFTER_FAILURES {
+            let st = states.get_mut(&btc()).expect("symbol state");
+            st.buffer.clear();
+            st.buffer.push_back(diff(S0 + 1, S0 + 3, vec![]));
+            st.buffer.push_back(diff(S0 + 8, S0 + 9, vec![]));
+            handle_snapshot(snapshot(S0 + 1, same_book()), &mut states, &out_tx, 0).await;
+        }
+        drain_into(&mut mirror, &mut out_rx);
+        assert!(
+            mirror.bids.is_empty() && mirror.asks.is_empty(),
+            "purge снял книгу у потребителя"
+        );
+
+        states.get_mut(&btc()).expect("symbol state").buffer.clear();
+        handle_snapshot(snapshot(S0 + 20, same_book()), &mut states, &out_tx, 0).await;
+        drain_into(&mut mirror, &mut out_rx);
+        let book = &states[&btc()].book;
+        assert!(book.ready);
+        assert_eq!(
+            (&mirror.bids, &mirror.asks),
+            (&book.bids, &book.asks),
+            "зеркало потребителя после purge и ресинка = книга гейтвея"
+        );
     }
 
     /// Регрессия: ресинк эмитит diff против прежней книги — пропавший
