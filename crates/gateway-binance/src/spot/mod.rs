@@ -1,23 +1,38 @@
 pub mod mapper;
-mod rest;
+pub(crate) mod rest;
 pub mod ws;
 
+use crate::SnapshotDepth;
 use async_trait::async_trait;
 use gateway_core::*;
 
 pub struct BinanceSpot {
     config: ExchangeConfig,
     rest: rest::BinanceRest,
+    /// Глубина REST-снимка книг `stream_orderbooks_batch`.
+    snapshot_depth: SnapshotDepth,
 }
 
 impl BinanceSpot {
     pub fn new(config: ExchangeConfig) -> Self {
         let rest = rest::BinanceRest::new(&config);
-        Self { config, rest }
+        Self {
+            config,
+            rest,
+            snapshot_depth: SnapshotDepth::default(),
+        }
     }
 
     pub fn public() -> Self {
         Self::new(ExchangeConfig::default())
+    }
+
+    /// Глубина REST-снимка, с которого собирается книга
+    /// `stream_orderbooks_batch` (по умолчанию 1000): снимок мельче —
+    /// бутстрап быстрее, см. [`SnapshotDepth`].
+    pub fn with_snapshot_depth(mut self, depth: SnapshotDepth) -> Self {
+        self.snapshot_depth = depth;
+        self
     }
 }
 
@@ -68,7 +83,16 @@ impl Exchange for BinanceSpot {
     }
 
     async fn stream_orderbooks_batch(&self, symbols: &[Symbol]) -> Result<BoxStream<OrderBook>> {
-        ws::stream_orderbooks_combined(&self.config, symbols).await
+        Ok(books_only(
+            self.stream_orderbook_events_batch(symbols).await?,
+        ))
+    }
+
+    async fn stream_orderbook_events_batch(
+        &self,
+        symbols: &[Symbol],
+    ) -> Result<BoxStream<BookEvent>> {
+        ws::stream_orderbook_events_combined(&self.config, symbols, self.snapshot_depth).await
     }
 
     async fn stream_trades_batch(&self, symbols: &[Symbol]) -> Result<BoxStream<Trade>> {

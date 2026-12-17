@@ -70,7 +70,16 @@ impl Exchange for BybitFutures {
 
     // Override default batch methods to use a single WS connection per call.
     async fn stream_orderbooks_batch(&self, symbols: &[Symbol]) -> Result<BoxStream<OrderBook>> {
-        ws::stream_orderbooks_batch(&self.config, symbols).await
+        Ok(books_only(
+            self.stream_orderbook_events_batch(symbols).await?,
+        ))
+    }
+
+    async fn stream_orderbook_events_batch(
+        &self,
+        symbols: &[Symbol],
+    ) -> Result<BoxStream<BookEvent>> {
+        ws::stream_orderbook_events_batch(&self.config, symbols).await
     }
 
     async fn stream_trades_batch(&self, symbols: &[Symbol]) -> Result<BoxStream<Trade>> {

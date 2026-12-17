@@ -15,7 +15,7 @@ pub struct BitgetResponse<T> {
 }
 
 // ---------------------------------------------------------------------------
-// Symbols (GET /api/v2/spot/public/symbols)
+// Symbols (GET /api/v3/market/instruments?category=SPOT)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
@@ -30,44 +30,40 @@ pub struct BitgetSymbolRaw {
     #[serde(rename = "quantityPrecision")]
     pub quantity_precision: String,
     pub status: String,
-    #[serde(rename = "minTradeUSDT")]
-    pub min_trade_usdt: String,
-    /// `"yes"` у токенизированных акций (V3-only) и у нескольких обычных
-    /// живых пар — см. `is_v3_only_stock`.
-    #[serde(default, rename = "areaSymbol")]
-    pub area_symbol: Option<String>,
+    #[serde(rename = "minOrderAmount")]
+    pub min_order_amount: String,
+    /// `"yes"` у токенизированных акций (rToken) — см. `is_tokenized_stock`.
+    #[serde(default, rename = "isReality")]
+    pub is_reality: Option<String>,
 }
 
-/// Токенизированная акция Bitget, доступная только через V3 API: по WS v2
-/// `books` молчит, REST v2 отвечает `40502 Please upgrade to access the V3
-/// API`. Отдельного поля для этого в `/api/v2/spot/public/symbols` нет:
-/// сверка 16.12.2026 — из 3099 пар с `areaSymbol = "yes"` 3090 акций с базой
-/// «строчная `r` + тикер» (`rCVCO`, `rSPY`, `rNVDA`); у остальных 9 базы
-/// другие (`PI`, `SOPH`, `preOPAI`, `USDGO`, `USDT`, `USDC`), и USDT-пары
-/// из них (PI, SOPH, PREOPAI, USDGO) по REST v2 отдают стакан. Без `"yes"`
-/// баз вида `r` + тикер нет. Ошибка правила безопасна: незнакомая V3-only
-/// пара останется `Trading` (молчащая подписка), живая — не пропадёт.
-fn is_v3_only_stock(raw: &BitgetSymbolRaw) -> bool {
-    let mut base = raw.base_coin.chars();
-    raw.area_symbol.as_deref() == Some("yes")
-        && base.next() == Some('r')
-        && base.next().is_some_and(|c| c.is_ascii_uppercase())
+/// Токенизированная акция Bitget (rToken: `rCVCO`, `rSPY`, `rNVDA`). Сверка
+/// V3 16.12.2026: `isReality = "yes"` у 3090 спот-пар, все — акции в USDT,
+/// ровно те же, что прежнее правило v2 «`areaSymbol = "yes"` + база `r` +
+/// тикер». Нужных потребителям данных у них нет и в V3: `books` и `books5`
+/// подписываются, но молчат, `publicTrade` — ошибка `30001 … doesn't exist`,
+/// REST-стакан — 1 уровень на сторону, живой только топ-1 `books1`. Поле
+/// `symbolType` для отсечения не годится: у живой PREOPAIUSDT `stock`, но
+/// `isReality = "no"`; живые пары с `areaSymbol = "yes"` (PI, SOPH, USDGO)
+/// тоже `isReality = "no"`.
+fn is_tokenized_stock(raw: &BitgetSymbolRaw) -> bool {
+    raw.is_reality.as_deref() == Some("yes")
 }
 
 pub fn symbols_to_exchange_info(symbols: Vec<BitgetSymbolRaw>) -> ExchangeInfo {
     let list = symbols
         .into_iter()
         .map(|raw| {
-            // V3-only акцию гейтвей на V2 не обслуживает: торгуемой не
-            // считаем, иначе потребители подписывают тысячи молчащих книг.
-            let status = if is_v3_only_stock(&raw) {
+            // Акцию торгуемой не считаем, иначе потребители подписывают
+            // тысячи молчащих книг и сделок.
+            let status = if is_tokenized_stock(&raw) {
                 SymbolStatus::Unknown
             } else {
                 bitget_status_to_unified(&raw.status)
             };
             let base_precision: u8 = raw.quantity_precision.parse().unwrap_or(0);
             let quote_precision: u8 = raw.price_precision.parse().unwrap_or(0);
-            let min_notional = Decimal::from_str(&raw.min_trade_usdt).ok();
+            let min_notional = Decimal::from_str(&raw.min_order_amount).ok();
 
             SymbolInfo {
                 symbol: Symbol::new(&raw.base_coin, &raw.quote_coin),
@@ -89,12 +85,16 @@ pub fn symbols_to_exchange_info(symbols: Vec<BitgetSymbolRaw>) -> ExchangeInfo {
 }
 
 // ---------------------------------------------------------------------------
-// OrderBook (GET /api/v2/spot/market/orderbook)
+// OrderBook (GET /api/v3/market/orderbook)
 // ---------------------------------------------------------------------------
 
+/// Уровни REST V3 — JSON-числа, мелкие цены в научной нотации
+/// (`[[2.033E-10,67461368389],…]`).
 #[derive(Debug, Deserialize)]
 pub struct BitgetOrderBookData {
+    #[serde(rename = "a")]
     pub asks: Vec<[serde_json::Value; 2]>,
+    #[serde(rename = "b")]
     pub bids: Vec<[serde_json::Value; 2]>,
     pub ts: String,
 }
@@ -113,23 +113,22 @@ impl BitgetOrderBookData {
 }
 
 // ---------------------------------------------------------------------------
-// Trades (GET /api/v2/spot/market/fills)
+// Trades (GET /api/v3/market/fills)
 // ---------------------------------------------------------------------------
 
+/// Сделка REST V3. Поля `symbol` в ответе нет — символ передаёт вызывающий.
 #[derive(Debug, Deserialize)]
 pub struct BitgetTradeRaw {
-    #[serde(rename = "tradeId")]
+    #[serde(rename = "execId")]
     pub trade_id: String,
     pub side: String,
     pub price: String,
     pub size: String,
     pub ts: String,
-    pub symbol: String,
 }
 
 impl BitgetTradeRaw {
-    pub fn into_trade(self) -> Trade {
-        let symbol = bitget_symbol_to_unified(&self.symbol);
+    pub fn into_trade(self, symbol: Symbol) -> Trade {
         let side = match self.side.as_str() {
             "buy" | "Buy" => Side::Buy,
             _ => Side::Sell,
@@ -147,22 +146,22 @@ impl BitgetTradeRaw {
 }
 
 // ---------------------------------------------------------------------------
-// Tickers (GET /api/v2/spot/market/tickers)
+// Tickers (GET /api/v3/market/tickers)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 pub struct BitgetTickerRaw {
     pub symbol: String,
-    #[serde(rename = "lastPr")]
-    pub last_pr: String,
-    #[serde(rename = "bidPr")]
-    pub bid_pr: String,
-    #[serde(rename = "askPr")]
-    pub ask_pr: String,
-    #[serde(rename = "baseVolume")]
-    pub base_volume: String,
-    #[serde(rename = "change24h")]
-    pub change_24h: String,
+    #[serde(rename = "lastPrice")]
+    pub last_price: String,
+    #[serde(rename = "bid1Price")]
+    pub bid1_price: String,
+    #[serde(rename = "ask1Price")]
+    pub ask1_price: String,
+    #[serde(rename = "volume24h")]
+    pub volume_24h: String,
+    #[serde(rename = "price24hPcnt")]
+    pub price_24h_pcnt: String,
     pub ts: String,
 }
 
@@ -172,23 +171,31 @@ impl BitgetTickerRaw {
         Ticker {
             exchange: ExchangeId::BitgetSpot,
             symbol,
-            last_price: Decimal::from_str(&self.last_pr).unwrap_or_default(),
-            bid: Decimal::from_str(&self.bid_pr).ok(),
-            ask: Decimal::from_str(&self.ask_pr).ok(),
-            volume_24h: Decimal::from_str(&self.base_volume).unwrap_or_default(),
-            price_change_pct_24h: Decimal::from_str(&self.change_24h).ok(),
+            last_price: Decimal::from_str(&self.last_price).unwrap_or_default(),
+            bid: Decimal::from_str(&self.bid1_price).ok(),
+            ask: Decimal::from_str(&self.ask1_price).ok(),
+            volume_24h: Decimal::from_str(&self.volume_24h).unwrap_or_default(),
+            price_change_pct_24h: Decimal::from_str(&self.price_24h_pcnt).ok(),
             timestamp_ms: self.ts.parse::<u64>().unwrap_or(0),
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Klines (GET /api/v2/spot/market/candles)
+// Klines (GET /api/v3/market/candles)
 // ---------------------------------------------------------------------------
+
+/// Свечи из ответа `candles` в порядке ответа: Bitget отдаёт их от старых к
+/// новым (v2 и V3, сверено 16.12.2026), разворачивать не нужно.
+pub fn parse_kline_rows(rows: &[Vec<String>], symbol: &Symbol) -> Vec<Candle> {
+    rows.iter()
+        .filter_map(|row| parse_kline_row(row, symbol.clone()))
+        .collect()
+}
 
 /// Parse a single Bitget kline row into a Candle.
 ///
-/// Row format: [ts, open, high, low, close, baseVol, quoteVol, usdtVol]
+/// Row format: [ts, open, high, low, close, baseVol, quoteVol] (V3; v2 — ещё usdtVol)
 pub fn parse_kline_row(row: &[String], symbol: Symbol) -> Option<Candle> {
     if row.len() < 6 {
         return None;
@@ -218,13 +225,18 @@ pub fn parse_kline_row(row: &[String], symbol: Symbol) -> Option<Candle> {
 // WebSocket types
 // ---------------------------------------------------------------------------
 
+/// Сделка топика `publicTrade` V3: `{i, p, v, S, T, L, isRPI}`.
 #[derive(Debug, Deserialize)]
 pub struct BitgetWsTradeRaw {
-    #[serde(rename = "tradeId")]
+    #[serde(rename = "i")]
     pub trade_id: String,
+    #[serde(rename = "S")]
     pub side: String,
+    #[serde(rename = "p")]
     pub price: String,
+    #[serde(rename = "v")]
     pub size: String,
+    #[serde(rename = "T")]
     pub ts: String,
 }
 
@@ -246,9 +258,12 @@ impl BitgetWsTradeRaw {
     }
 }
 
+/// Книга топика `books` V3: `{a, b, seq, pseq, ts, maxdepth}`.
 #[derive(Debug, Deserialize)]
 pub struct BitgetWsOrderBook {
+    #[serde(rename = "a")]
     pub asks: Vec<[serde_json::Value; 2]>,
+    #[serde(rename = "b")]
     pub bids: Vec<[serde_json::Value; 2]>,
     pub ts: String,
     /// Текущий sequence id.
@@ -278,18 +293,39 @@ impl BitgetWsOrderBook {
 pub fn parse_book_levels(raw: &[[serde_json::Value; 2]]) -> Vec<(Decimal, Decimal)> {
     raw.iter()
         .filter_map(|pair| {
-            let price = json_value_to_str(&pair[0])
-                .and_then(|s| Decimal::from_str(&s).ok())?;
-            let qty = json_value_to_str(&pair[1])
-                .and_then(|s| Decimal::from_str(&s).ok())?;
+            let price = json_value_to_decimal(&pair[0])?;
+            let qty = json_value_to_decimal(&pair[1])?;
             Some((price, qty))
         })
         .collect()
 }
 
-/// Parse a WS candle array: [ts, open, high, low, close, baseVol, quoteVol, usdtVol]
-pub fn parse_ws_kline(row: &[String], symbol: Symbol) -> Option<Candle> {
-    parse_kline_row(row, symbol)
+/// Свеча топика `kline` V3 — объект, а не массив строк, как в v2.
+#[derive(Debug, Deserialize)]
+pub struct BitgetWsKlineRaw {
+    pub start: String,
+    pub open: String,
+    pub high: String,
+    pub low: String,
+    pub close: String,
+    pub volume: String,
+}
+
+impl BitgetWsKlineRaw {
+    pub fn into_candle(self, symbol: Symbol) -> Option<Candle> {
+        Some(Candle {
+            exchange: ExchangeId::BitgetSpot,
+            symbol,
+            open: Decimal::from_str(&self.open).ok()?,
+            high: Decimal::from_str(&self.high).ok()?,
+            low: Decimal::from_str(&self.low).ok()?,
+            close: Decimal::from_str(&self.close).ok()?,
+            volume: Decimal::from_str(&self.volume).ok()?,
+            open_time_ms: self.start.parse::<u64>().ok()?,
+            close_time_ms: 0,
+            is_closed: true,
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -305,11 +341,21 @@ fn json_value_to_str(v: &serde_json::Value) -> Option<String> {
     }
 }
 
+/// Decimal из уровня книги: строка (WS) или число (REST V3). Мелкие цены
+/// REST V3 — в научной нотации (`2.033E-10`, serde_json печатает
+/// `2.033e-10`), их `from_str` не берёт — разбираем `from_scientific`, точно.
+fn json_value_to_decimal(v: &serde_json::Value) -> Option<Decimal> {
+    let s = json_value_to_str(v)?;
+    Decimal::from_str(&s)
+        .or_else(|_| Decimal::from_scientific(&s))
+        .ok()
+}
+
 fn parse_levels(raw: &[[serde_json::Value; 2]]) -> Vec<Level> {
     raw.iter()
         .filter_map(|pair| {
-            let price = Decimal::from_str(&json_value_to_str(&pair[0])?).ok()?;
-            let qty = Decimal::from_str(&json_value_to_str(&pair[1])?).ok()?;
+            let price = json_value_to_decimal(&pair[0])?;
+            let qty = json_value_to_decimal(&pair[1])?;
             Some(Level::new(price, qty))
         })
         .collect()
@@ -320,8 +366,15 @@ pub fn unified_to_bitget(symbol: &Symbol) -> String {
     format!("{}{}", symbol.base, symbol.quote)
 }
 
-/// Known quote suffixes in priority order (longest first to avoid partial matches).
-const KNOWN_QUOTES: &[&str] = &["USDT", "USDC", "BTC", "ETH", "DAI", "EUR"];
+/// Котировки спота Bitget (`quoteCoin` V3 instruments 16.12.2026, плюс
+/// прежний `DAI`) — от длинных к коротким: побеждает самый длинный суффикс,
+/// иначе `BTCRLUSD` разобрался бы как `BTCRL` + `USD`. Сверка на всех 3652
+/// спот-парах V3 и 923 контрактах USDT-FUTURES — расхождений с
+/// `baseCoin`/`quoteCoin` 0.
+const KNOWN_QUOTES: &[&str] = &[
+    "RLUSD", "USDT", "USDC", "USD1", "USDE", "BTC", "ETH", "DAI", "EUR", "BRL", "USD", "SOL",
+    "VND", "U",
+];
 
 /// Convert a Bitget raw symbol string (e.g. "BTCUSDT") to a unified Symbol.
 pub fn bitget_symbol_to_unified(raw: &str) -> Symbol {
@@ -337,43 +390,31 @@ pub fn bitget_symbol_to_unified(raw: &str) -> Symbol {
     Symbol::new(&upper, "")
 }
 
-/// Map a unified Interval to the Bitget REST interval string.
-pub fn interval_to_bitget_rest(interval: Interval) -> &'static str {
+/// Интервал V3 — REST `interval=` и поле `interval` WS-топика `kline`
+/// (`1h` вместо `1H` — ошибка `40020`).
+pub fn interval_to_bitget_v3(interval: Interval) -> &'static str {
     match interval {
-        Interval::S1 => "1min", // S1 unsupported, fallback to 1min
-        Interval::M1 => "1min",
-        Interval::M3 => "3min",
-        Interval::M5 => "5min",
-        Interval::M15 => "15min",
-        Interval::M30 => "30min",
-        Interval::H1 => "1h",
-        Interval::H4 => "4h",
-        Interval::D1 => "1day",
-        Interval::W1 => "1week",
-    }
-}
-
-/// Map a unified Interval to the Bitget WS channel string.
-pub fn interval_to_bitget_ws(interval: Interval) -> &'static str {
-    match interval {
-        Interval::S1 => "candle1m", // S1 unsupported, fallback to 1m
-        Interval::M1 => "candle1m",
-        Interval::M3 => "candle3m",
-        Interval::M5 => "candle5m",
-        Interval::M15 => "candle15m",
-        Interval::M30 => "candle30m",
-        Interval::H1 => "candle1H",
-        Interval::H4 => "candle4H",
-        Interval::D1 => "candle1D",
-        Interval::W1 => "candle1W",
+        Interval::S1 => "1m", // S1 unsupported, fallback to 1m
+        Interval::M1 => "1m",
+        Interval::M3 => "3m",
+        Interval::M5 => "5m",
+        Interval::M15 => "15m",
+        Interval::M30 => "30m",
+        Interval::H1 => "1H",
+        Interval::H4 => "4H",
+        Interval::D1 => "1D",
+        Interval::W1 => "1W",
     }
 }
 
 /// Map a Bitget status string to a unified SymbolStatus.
+///
+/// `limit_open` — статус спота V3 у пар, которые в v2 были `halt`
+/// (WEETHUSDT, USDSUSDT и ещё 4 на 16.12.2026).
 pub fn bitget_status_to_unified(status: &str) -> SymbolStatus {
     match status {
         "online" | "normal" => SymbolStatus::Trading,
-        "halt" => SymbolStatus::Halted,
+        "halt" | "limit_open" => SymbolStatus::Halted,
         _ => SymbolStatus::Unknown,
     }
 }
@@ -388,28 +429,17 @@ mod tests {
     use rust_decimal_macros::dec;
 
     #[test]
-    fn test_interval_to_bitget_rest() {
-        assert_eq!(interval_to_bitget_rest(Interval::S1), "1min");
-        assert_eq!(interval_to_bitget_rest(Interval::M1), "1min");
-        assert_eq!(interval_to_bitget_rest(Interval::M3), "3min");
-        assert_eq!(interval_to_bitget_rest(Interval::M5), "5min");
-        assert_eq!(interval_to_bitget_rest(Interval::M15), "15min");
-        assert_eq!(interval_to_bitget_rest(Interval::M30), "30min");
-        assert_eq!(interval_to_bitget_rest(Interval::H1), "1h");
-        assert_eq!(interval_to_bitget_rest(Interval::H4), "4h");
-        assert_eq!(interval_to_bitget_rest(Interval::D1), "1day");
-        assert_eq!(interval_to_bitget_rest(Interval::W1), "1week");
-    }
-
-    #[test]
-    fn test_interval_to_bitget_ws() {
-        assert_eq!(interval_to_bitget_ws(Interval::S1), "candle1m");
-        assert_eq!(interval_to_bitget_ws(Interval::M1), "candle1m");
-        assert_eq!(interval_to_bitget_ws(Interval::M5), "candle5m");
-        assert_eq!(interval_to_bitget_ws(Interval::H1), "candle1H");
-        assert_eq!(interval_to_bitget_ws(Interval::H4), "candle4H");
-        assert_eq!(interval_to_bitget_ws(Interval::D1), "candle1D");
-        assert_eq!(interval_to_bitget_ws(Interval::W1), "candle1W");
+    fn test_interval_to_bitget_v3() {
+        assert_eq!(interval_to_bitget_v3(Interval::S1), "1m");
+        assert_eq!(interval_to_bitget_v3(Interval::M1), "1m");
+        assert_eq!(interval_to_bitget_v3(Interval::M3), "3m");
+        assert_eq!(interval_to_bitget_v3(Interval::M5), "5m");
+        assert_eq!(interval_to_bitget_v3(Interval::M15), "15m");
+        assert_eq!(interval_to_bitget_v3(Interval::M30), "30m");
+        assert_eq!(interval_to_bitget_v3(Interval::H1), "1H");
+        assert_eq!(interval_to_bitget_v3(Interval::H4), "4H");
+        assert_eq!(interval_to_bitget_v3(Interval::D1), "1D");
+        assert_eq!(interval_to_bitget_v3(Interval::W1), "1W");
     }
 
     #[test]
@@ -441,10 +471,44 @@ mod tests {
         assert_eq!(u5.quote, "EUR");
     }
 
+    /// Регрессия: котировки V3 спота (`USD1`, `BRL`, `USD`, `USDE`, `RLUSD`,
+    /// `SOL`, `U`, `VND`) не разбирались — символ без котировки
+    /// (`BTCRLUSD` → `BTCRLUSD`/""), а книга и сделки по WS — под чужим
+    /// символом. Символы — живые пары V3 instruments 16.12.2026; самый
+    /// длинный суффикс побеждает короткий (`RLUSD`, не `USD`).
+    #[test]
+    fn test_symbol_conversion_v3_quotes() {
+        let cases = [
+            ("BTCRLUSD", "BTC", "RLUSD"),
+            ("USDTUSD", "USDT", "USD"),
+            ("USDGOUSD", "USDGO", "USD"),
+            ("BTCUSD1", "BTC", "USD1"),
+            ("ETHUSDE", "ETH", "USDE"),
+            ("BTCU", "BTC", "U"),
+            ("BGSOLSOL", "BGSOL", "SOL"),
+            ("USDTVND", "USDT", "VND"),
+            ("BTCBRL", "BTC", "BRL"),
+            ("BTCUSDT", "BTC", "USDT"),
+        ];
+        for (raw, base, quote) in cases {
+            assert_eq!(
+                bitget_symbol_to_unified(raw),
+                Symbol::new(base, quote),
+                "{raw}"
+            );
+        }
+        assert!(
+            KNOWN_QUOTES.windows(2).all(|w| w[0].len() >= w[1].len()),
+            "котировки — от длинных к коротким"
+        );
+    }
+
     #[test]
     fn test_bitget_status() {
         assert_eq!(bitget_status_to_unified("online"), SymbolStatus::Trading);
         assert_eq!(bitget_status_to_unified("halt"), SymbolStatus::Halted);
+        assert_eq!(bitget_status_to_unified("limit_open"), SymbolStatus::Halted);
+        assert_eq!(bitget_status_to_unified("offline"), SymbolStatus::Unknown);
         assert_eq!(bitget_status_to_unified("other"), SymbolStatus::Unknown);
         assert_eq!(bitget_status_to_unified(""), SymbolStatus::Unknown);
     }
@@ -455,6 +519,7 @@ mod tests {
             r#"{
                 "code": "00000",
                 "msg": "success",
+                "requestTime": 1797446849553,
                 "data": [{"key": "value"}]
             }"#,
         )
@@ -469,9 +534,9 @@ mod tests {
     fn test_orderbook_conversion() {
         let raw: BitgetOrderBookData = serde_json::from_str(
             r#"{
-                "asks": [["50001.00", "2.0"]],
-                "bids": [["50000.00", "1.0"], ["49999.00", "0.5"]],
-                "ts": "1700000000000"
+                "a": [[42775.24, 0.437684]],
+                "b": [[42775.23, 1.5], [42775.2, 0.000179]],
+                "ts": "1797446192565"
             }"#,
         )
         .unwrap();
@@ -482,50 +547,70 @@ mod tests {
         assert_eq!(ob.symbol.quote, "USDT");
         assert_eq!(ob.bids.len(), 2);
         assert_eq!(ob.asks.len(), 1);
-        assert_eq!(ob.bids[0].price, dec!(50000.00));
-        assert_eq!(ob.bids[0].qty, dec!(1.0));
-        assert_eq!(ob.asks[0].price, dec!(50001.00));
-        assert_eq!(ob.asks[0].qty, dec!(2.0));
+        assert_eq!(ob.bids[0].price, dec!(42775.23));
+        assert_eq!(ob.bids[0].qty, dec!(1.5));
+        assert_eq!(ob.bids[1].qty, dec!(0.000179));
+        assert_eq!(ob.asks[0].price, dec!(42775.24));
+        assert_eq!(ob.asks[0].qty, dec!(0.437684));
         assert!(ob.sequence.is_none());
-        assert_eq!(ob.timestamp_ms, 1700000000000);
+        assert_eq!(ob.timestamp_ms, 1797446192565);
+    }
+
+    /// Регрессия: REST V3 отдаёт уровни числами, мелкие цены — в научной
+    /// нотации; разбор через `Decimal::from_str` молча выбрасывал такой
+    /// уровень. Кадр — `/api/v3/market/orderbook` BABYDOGEUSDT 16.12.2026.
+    #[test]
+    fn test_orderbook_scientific_notation() {
+        let raw: BitgetOrderBookData = serde_json::from_str(
+            r#"{"a":[[2.033E-10,67461368389]],"b":[[2.030E-10,4558005643240]],"ts":"1797446849258"}"#,
+        )
+        .unwrap();
+
+        let ob = raw.into_orderbook(Symbol::new("BABYDOGE", "USDT"));
+        assert_eq!(ob.asks.len(), 1);
+        assert_eq!(ob.bids.len(), 1);
+        assert_eq!(ob.asks[0].price, dec!(0.0000000002033));
+        assert_eq!(ob.asks[0].qty, dec!(67461368389));
+        assert_eq!(ob.bids[0].price, dec!(0.000000000203));
+        assert_eq!(ob.bids[0].qty, dec!(4558005643240));
     }
 
     #[test]
     fn test_trade_conversion() {
         let raw: BitgetTradeRaw = serde_json::from_str(
             r#"{
-                "tradeId": "abc123",
-                "symbol": "ETHUSDT",
-                "price": "2000.50",
-                "size": "0.5",
+                "execId": "1517164789349728256",
+                "price": "42779.77",
+                "size": "0.007049",
                 "side": "buy",
-                "ts": "1700000000000"
+                "ts": "1797446194016",
+                "execLinkId": "1517164789349728257",
+                "isRPI": "NO"
             }"#,
         )
         .unwrap();
 
-        let trade = raw.into_trade();
+        let trade = raw.into_trade(Symbol::new("BTC", "USDT"));
         assert_eq!(trade.exchange, ExchangeId::BitgetSpot);
-        assert_eq!(trade.symbol.base, "ETH");
+        assert_eq!(trade.symbol.base, "BTC");
         assert_eq!(trade.symbol.quote, "USDT");
-        assert_eq!(trade.price, dec!(2000.50));
-        assert_eq!(trade.qty, dec!(0.5));
+        assert_eq!(trade.price, dec!(42779.77));
+        assert_eq!(trade.qty, dec!(0.007049));
         assert_eq!(trade.side, Side::Buy);
-        assert_eq!(trade.trade_id, Some("abc123".to_string()));
-        assert_eq!(trade.timestamp_ms, 1700000000000);
+        assert_eq!(trade.trade_id, Some("1517164789349728256".to_string()));
+        assert_eq!(trade.timestamp_ms, 1797446194016);
     }
 
     #[test]
     fn test_trade_sell_side() {
         let raw = BitgetTradeRaw {
             trade_id: "def456".to_string(),
-            symbol: "BTCUSDT".to_string(),
             price: "50000.00".to_string(),
             size: "0.01".to_string(),
             side: "sell".to_string(),
             ts: "1700000000001".to_string(),
         };
-        let trade = raw.into_trade();
+        let trade = raw.into_trade(Symbol::new("BTC", "USDT"));
         assert_eq!(trade.side, Side::Sell);
     }
 
@@ -533,13 +618,21 @@ mod tests {
     fn test_ticker_conversion() {
         let raw: BitgetTickerRaw = serde_json::from_str(
             r#"{
+                "category": "SPOT",
                 "symbol": "BTCUSDT",
-                "lastPr": "50000.00",
-                "bidPr": "49999.00",
-                "askPr": "50001.00",
-                "baseVolume": "12345.678",
-                "change24h": "0.025",
-                "ts": "1700000000000"
+                "ts": "1797446848142",
+                "lastPrice": "43183.57",
+                "openPrice24h": "45307.75",
+                "highPrice24h": "45788.51",
+                "lowPrice24h": "42511.12",
+                "ask1Price": "43183.69",
+                "bid1Price": "43183.68",
+                "bid1Size": "0.490594",
+                "ask1Size": "0.099402",
+                "price24hPcnt": "-0.04688",
+                "volume24h": "9560.095187",
+                "turnover24h": "422072581.073173",
+                "platformTurnover24h": ""
             }"#,
         )
         .unwrap();
@@ -548,12 +641,30 @@ mod tests {
         assert_eq!(ticker.exchange, ExchangeId::BitgetSpot);
         assert_eq!(ticker.symbol.base, "BTC");
         assert_eq!(ticker.symbol.quote, "USDT");
-        assert_eq!(ticker.last_price, dec!(50000.00));
-        assert_eq!(ticker.bid, Some(dec!(49999.00)));
-        assert_eq!(ticker.ask, Some(dec!(50001.00)));
-        assert_eq!(ticker.volume_24h, dec!(12345.678));
-        assert_eq!(ticker.price_change_pct_24h, Some(dec!(0.025)));
-        assert_eq!(ticker.timestamp_ms, 1700000000000);
+        assert_eq!(ticker.last_price, dec!(43183.57));
+        assert_eq!(ticker.bid, Some(dec!(43183.68)));
+        assert_eq!(ticker.ask, Some(dec!(43183.69)));
+        assert_eq!(ticker.volume_24h, dec!(9560.095187));
+        assert_eq!(ticker.price_change_pct_24h, Some(dec!(-0.04688)));
+        assert_eq!(ticker.timestamp_ms, 1797446848142);
+    }
+
+    /// Регрессия: `candles()` разворачивал ответ («Bitget returns newest
+    /// first») и отдавал свечи от новых к старым. Bitget отдаёт их по
+    /// возрастанию — кадр `/api/v3/market/candles` BTCUSDT 1m 16.12.2026.
+    #[test]
+    fn test_kline_rows_keep_ascending_order() {
+        let rows: Vec<Vec<String>> = serde_json::from_str(
+            r#"[["1797446640000","42959.98","43031.33","42957.25","43009.7","30.994416","1332691.79457504"],
+                ["1797446700000","43009.7","43059.24","42985","43051.5","3.811347","163930.33822721"],
+                ["1797446760000","43051.5","43136.36","43051.5","43095.45","8.046796","346734.5316511"]]"#,
+        )
+        .unwrap();
+        let candles = parse_kline_rows(&rows, &Symbol::new("BTC", "USDT"));
+        let times: Vec<u64> = candles.iter().map(|c| c.open_time_ms).collect();
+        assert_eq!(times, vec![1797446640000, 1797446700000, 1797446760000]);
+        assert_eq!(candles[2].close, dec!(43095.45));
+        assert_eq!(candles[2].volume, dec!(8.046796));
     }
 
     #[test]
@@ -587,60 +698,93 @@ mod tests {
         assert!(parse_kline_row(&row, Symbol::new("BTC", "USDT")).is_none());
     }
 
+    /// Кадр `publicTrade` V3 BTCUSDT 16.12.2026 (элемент `data`).
     #[test]
     fn test_ws_trade_conversion() {
         let raw: BitgetWsTradeRaw = serde_json::from_str(
             r#"{
-                "tradeId": "trade-999",
-                "price": "2000.00",
-                "size": "0.5",
-                "side": "sell",
-                "ts": "1700000000000"
+                "i": "1517164884803698690",
+                "p": "42783.03",
+                "v": "0.000001",
+                "S": "buy",
+                "T": "1797446216774",
+                "L": "1517164884803698691",
+                "isRPI": "no"
             }"#,
         )
         .unwrap();
 
-        let trade = raw.into_trade(Symbol::new("ETH", "USDT"));
-        assert_eq!(trade.symbol.base, "ETH");
+        let trade = raw.into_trade(Symbol::new("BTC", "USDT"));
+        assert_eq!(trade.symbol.base, "BTC");
         assert_eq!(trade.symbol.quote, "USDT");
-        assert_eq!(trade.price, dec!(2000.00));
-        assert_eq!(trade.qty, dec!(0.5));
-        assert_eq!(trade.side, Side::Sell);
-        assert_eq!(trade.trade_id, Some("trade-999".to_string()));
-        assert_eq!(trade.timestamp_ms, 1700000000000);
+        assert_eq!(trade.price, dec!(42783.03));
+        assert_eq!(trade.qty, dec!(0.000001));
+        assert_eq!(trade.side, Side::Buy);
+        assert_eq!(trade.trade_id, Some("1517164884803698690".to_string()));
+        assert_eq!(trade.timestamp_ms, 1797446216774);
     }
 
+    /// Кадр `books` V3 BTCUSDT 16.12.2026 (элемент `data`, уровни обрезаны).
     #[test]
     fn test_ws_orderbook_conversion() {
         let raw: BitgetWsOrderBook = serde_json::from_str(
             r#"{
-                "asks": [["50001.00", "2.0"]],
-                "bids": [["50000.00", "1.0"]],
-                "ts": "1700000000000",
-                "checksum": 0,
-                "seq": 100
+                "a": [["42783.85", "0"], ["42785.03", "0.116512"]],
+                "b": [["42778.17", "0.391958"]],
+                "seq": 1146029815283,
+                "pseq": 1146029813782,
+                "ts": "1797446216763",
+                "maxdepth": "1000"
             }"#,
         )
         .unwrap();
 
+        assert_eq!(raw.pseq, Some(1146029813782));
         let ob = raw.into_orderbook(Symbol::new("BTC", "USDT"));
         assert_eq!(ob.exchange, ExchangeId::BitgetSpot);
         assert_eq!(ob.symbol.base, "BTC");
         assert_eq!(ob.symbol.quote, "USDT");
         assert_eq!(ob.bids.len(), 1);
-        assert_eq!(ob.asks.len(), 1);
-        assert_eq!(ob.bids[0].price, dec!(50000.00));
-        assert_eq!(ob.asks[0].price, dec!(50001.00));
-        assert_eq!(ob.sequence, Some(100));
-        assert_eq!(ob.timestamp_ms, 1700000000000);
+        assert_eq!(ob.asks.len(), 2);
+        assert_eq!(ob.bids[0].price, dec!(42778.17));
+        assert_eq!(ob.asks[0].qty, dec!(0));
+        assert_eq!(ob.asks[1].price, dec!(42785.03));
+        assert_eq!(ob.sequence, Some(1146029815283));
+        assert_eq!(ob.timestamp_ms, 1797446216763);
+    }
+
+    /// Кадр `kline` V3 BTCUSDT 1m 16.12.2026 (элемент `data`).
+    #[test]
+    fn test_ws_kline_conversion() {
+        let raw: BitgetWsKlineRaw = serde_json::from_str(
+            r#"{
+                "start": "1797446460000",
+                "open": "42850",
+                "close": "42888.37",
+                "high": "42888.37",
+                "low": "42850",
+                "volume": "1.079951",
+                "turnover": "46288.07401897"
+            }"#,
+        )
+        .unwrap();
+
+        let candle = raw.into_candle(Symbol::new("BTC", "USDT")).unwrap();
+        assert_eq!(candle.exchange, ExchangeId::BitgetSpot);
+        assert_eq!(candle.open_time_ms, 1797446460000);
+        assert_eq!(candle.open, dec!(42850));
+        assert_eq!(candle.high, dec!(42888.37));
+        assert_eq!(candle.low, dec!(42850));
+        assert_eq!(candle.close, dec!(42888.37));
+        assert_eq!(candle.volume, dec!(1.079951));
     }
 
     #[test]
     fn test_ws_orderbook_no_seq() {
         let raw: BitgetWsOrderBook = serde_json::from_str(
             r#"{
-                "asks": [],
-                "bids": [],
+                "a": [],
+                "b": [],
                 "ts": "0"
             }"#,
         )
@@ -675,30 +819,17 @@ mod tests {
         assert_eq!(levels[0].price, dec!(50.00));
     }
 
+    /// Кадры — `/api/v3/market/instruments?category=SPOT` 16.12.2026 (лишние
+    /// поля ответа опущены).
     #[test]
     fn test_exchange_info_conversion() {
-        let symbols = vec![
-            BitgetSymbolRaw {
-                symbol: "BTCUSDT".to_string(),
-                base_coin: "BTC".to_string(),
-                quote_coin: "USDT".to_string(),
-                price_precision: "2".to_string(),
-                quantity_precision: "6".to_string(),
-                status: "online".to_string(),
-                min_trade_usdt: "1".to_string(),
-                area_symbol: None,
-            },
-            BitgetSymbolRaw {
-                symbol: "ETHUSDT".to_string(),
-                base_coin: "ETH".to_string(),
-                quote_coin: "USDT".to_string(),
-                price_precision: "2".to_string(),
-                quantity_precision: "4".to_string(),
-                status: "halt".to_string(),
-                min_trade_usdt: "5".to_string(),
-                area_symbol: None,
-            },
-        ];
+        let symbols: Vec<BitgetSymbolRaw> = serde_json::from_str(
+            r#"[
+                {"symbol":"BTCUSDT","category":"SPOT","baseCoin":"BTC","quoteCoin":"USDT","pricePrecision":"2","quantityPrecision":"6","status":"online","minOrderAmount":"1","symbolType":"crypto","isReality":"no"},
+                {"symbol":"WEETHUSDT","category":"SPOT","baseCoin":"WEETH","quoteCoin":"USDT","pricePrecision":"2","quantityPrecision":"4","status":"limit_open","minOrderAmount":"1","symbolType":"crypto","isReality":"no"}
+            ]"#,
+        )
+        .unwrap();
 
         let info = symbols_to_exchange_info(symbols);
         assert_eq!(info.exchange, ExchangeId::BitgetSpot);
@@ -714,30 +845,30 @@ mod tests {
         assert!(btc.min_qty.is_none());
         assert!(btc.tick_size.is_none());
 
-        let eth = &info.symbols[1];
-        assert_eq!(eth.status, SymbolStatus::Halted);
+        let weeth = &info.symbols[1];
+        assert_eq!(weeth.status, SymbolStatus::Halted);
     }
 
-    /// Регрессия: токенизированные акции (`areaSymbol = "yes"`, база
-    /// `r` + тикер; только V3 API: WS v2 молчит, REST v2 — `40502`) считались
-    /// `Trading` — коллектор подписывал 3579 книг, жили 489. Первое правило
-    /// «весь `yes` не торгуется» сняло и живые V2-пары `yes` (PI, SOPH,
-    /// PREOPAI, USDGO), нужные density. Кадры — `/api/v2/spot/public/symbols`
-    /// 16.12.2026, кроме последнего.
+    /// Регрессия: токенизированные акции считались `Trading` — коллектор
+    /// подписывал 3579 книг, жили 489. Первое правило «весь `areaSymbol =
+    /// "yes"` не торгуется» сняло и живые пары `yes` (PI, SOPH, PREOPAI,
+    /// USDGO), нужные density; правило v2 «`yes` + база `r` + тикер» было
+    /// эвристикой по имени. В V3 акцию отмечает поле `isReality = "yes"`.
+    /// Кадры — `/api/v3/market/instruments?category=SPOT` 16.12.2026 (лишние
+    /// поля опущены), кроме последнего.
     #[test]
-    fn test_v3_only_stocks_are_not_trading() {
+    fn test_tokenized_stocks_are_not_trading() {
         let raw: Vec<BitgetSymbolRaw> = serde_json::from_str(
             r#"[
-                {"symbol":"PIUSDT","baseCoin":"PI","quoteCoin":"USDT","pricePrecision":"6","quantityPrecision":"2","status":"online","minTradeUSDT":"1","areaSymbol":"yes"},
-                {"symbol":"SOPHUSDT","baseCoin":"SOPH","quoteCoin":"USDT","pricePrecision":"6","quantityPrecision":"2","status":"online","minTradeUSDT":"1","areaSymbol":"yes"},
-                {"symbol":"PREOPAIUSDT","baseCoin":"preOPAI","quoteCoin":"USDT","pricePrecision":"2","quantityPrecision":"4","status":"online","minTradeUSDT":"1","areaSymbol":"yes"},
-                {"symbol":"USDGOUSDT","baseCoin":"USDGO","quoteCoin":"USDT","pricePrecision":"4","quantityPrecision":"4","status":"online","minTradeUSDT":"1","areaSymbol":"yes"},
-                {"symbol":"RCVCOUSDT","baseCoin":"rCVCO","quoteCoin":"USDT","pricePrecision":"2","quantityPrecision":"4","status":"online","minTradeUSDT":"10","areaSymbol":"yes"},
-                {"symbol":"RSPYUSDT","baseCoin":"rSPY","quoteCoin":"USDT","pricePrecision":"2","quantityPrecision":"4","status":"online","minTradeUSDT":"10","areaSymbol":"yes"},
-                {"symbol":"RNVDAUSDT","baseCoin":"rNVDA","quoteCoin":"USDT","pricePrecision":"2","quantityPrecision":"4","status":"online","minTradeUSDT":"10","areaSymbol":"yes"},
-                {"symbol":"TRXUSDT","baseCoin":"TRX","quoteCoin":"USDT","pricePrecision":"5","quantityPrecision":"4","status":"online","minTradeUSDT":"1","areaSymbol":"no"},
-                {"symbol":"OLDUSDT","baseCoin":"OLD","quoteCoin":"USDT","pricePrecision":"5","quantityPrecision":"4","status":"online","minTradeUSDT":"1"},
-                {"symbol":"RETHUSDT","baseCoin":"rETH","quoteCoin":"USDT","pricePrecision":"2","quantityPrecision":"4","status":"online","minTradeUSDT":"1","areaSymbol":"no"}
+                {"symbol":"PIUSDT","baseCoin":"PI","quoteCoin":"USDT","pricePrecision":"6","quantityPrecision":"2","status":"online","minOrderAmount":"1","areaSymbol":"yes","symbolType":"crypto","isReality":"no"},
+                {"symbol":"SOPHUSDT","baseCoin":"SOPH","quoteCoin":"USDT","pricePrecision":"6","quantityPrecision":"2","status":"online","minOrderAmount":"1","areaSymbol":"yes","symbolType":"crypto","isReality":"no"},
+                {"symbol":"PREOPAIUSDT","baseCoin":"preOPAI","quoteCoin":"USDT","pricePrecision":"2","quantityPrecision":"4","status":"online","minOrderAmount":"1","areaSymbol":"yes","symbolType":"stock","isReality":"no"},
+                {"symbol":"USDGOUSDT","baseCoin":"USDGO","quoteCoin":"USDT","pricePrecision":"4","quantityPrecision":"4","status":"online","minOrderAmount":"1","areaSymbol":"yes","symbolType":"crypto","isReality":"no"},
+                {"symbol":"RCVCOUSDT","baseCoin":"rCVCO","quoteCoin":"USDT","pricePrecision":"2","quantityPrecision":"0","status":"online","minOrderAmount":"10","areaSymbol":"yes","symbolType":"stock","isReality":"yes"},
+                {"symbol":"RSPYUSDT","baseCoin":"rSPY","quoteCoin":"USDT","pricePrecision":"2","quantityPrecision":"4","status":"online","minOrderAmount":"10","areaSymbol":"yes","symbolType":"stock","isReality":"yes"},
+                {"symbol":"RNVDAUSDT","baseCoin":"rNVDA","quoteCoin":"USDT","pricePrecision":"2","quantityPrecision":"4","status":"online","minOrderAmount":"10","areaSymbol":"yes","symbolType":"stock","isReality":"yes"},
+                {"symbol":"TRXUSDT","baseCoin":"TRX","quoteCoin":"USDT","pricePrecision":"5","quantityPrecision":"4","status":"online","minOrderAmount":"1","symbolType":"crypto","isReality":"no"},
+                {"symbol":"OLDUSDT","baseCoin":"OLD","quoteCoin":"USDT","pricePrecision":"5","quantityPrecision":"4","status":"online","minOrderAmount":"1"}
             ]"#,
         )
         .unwrap();
@@ -753,16 +884,15 @@ mod tests {
             vec![
                 ("PIUSDT", Trading),
                 ("SOPHUSDT", Trading),
+                // `symbolType = "stock"`, но живая (`books` — 753 уровня).
                 ("PREOPAIUSDT", Trading),
                 ("USDGOUSDT", Trading),
                 ("RCVCOUSDT", Unknown),
                 ("RSPYUSDT", Unknown),
                 ("RNVDAUSDT", Unknown),
                 ("TRXUSDT", Trading),
+                // Подставной кадр (такой пары нет): без `isReality` торгуется.
                 ("OLDUSDT", Trading),
-                // Подставной кадр (такой пары нет): база вида `r` + тикер без
-                // `areaSymbol = "yes"` торгуется.
-                ("RETHUSDT", Trading),
             ]
         );
     }

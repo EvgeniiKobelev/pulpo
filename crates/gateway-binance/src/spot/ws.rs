@@ -1,6 +1,8 @@
+use crate::liquidity::spot_ranks;
 use crate::rate_limit::spot_limiter;
 use crate::spot::mapper::*;
 use crate::spot::rest::BinanceRest;
+use crate::SnapshotDepth;
 use futures::{SinkExt, StreamExt};
 use gateway_core::LocalOrderBook;
 use gateway_core::*;
@@ -33,9 +35,6 @@ const MAX_BUFFER: usize = 16384;
 /// downstream снял зомби, вместо показа их до следующего успешного re-sync.
 const PURGE_AFTER_FAILURES: u32 = 3;
 
-/// REST endpoint weight за вызов `/api/v3/depth?limit=1000`.
-const DEPTH_WEIGHT: u32 = 20;
-
 const WS_URL: &str = "wss://stream.binance.com:9443/ws";
 
 /// Maximum number of streams per single WebSocket connection.
@@ -56,10 +55,13 @@ const MAX_STREAMS_PER_CONNECTION: usize = 100;
 ///
 /// The connection is automatically re-established with exponential back-off
 /// whenever the remote side disconnects.
+///
+/// Кадры идут как `WsFrame::Data`; на каждом обрыве, перед реконнектом, —
+/// одна отметка `WsFrame::Disconnected` (стримам без книг — `ws_data`).
 async fn subscribe_and_stream(
     url: &str,
     streams: Vec<String>,
-) -> Result<BoxStream<serde_json::Value>> {
+) -> Result<BoxStream<WsFrame<serde_json::Value>>> {
     let url = url.to_string();
 
     let (ws_stream, _) = connect_timeout(connect_async(&url))
@@ -88,7 +90,7 @@ async fn subscribe_and_stream(
     }
 
     // 8192→32768 (C): больше запас Layer-1 relief-клапана до дропа depth-фрейма.
-    let (tx, rx) = mpsc::channel::<serde_json::Value>(32768);
+    let (tx, rx) = mpsc::channel::<WsFrame<serde_json::Value>>(32768);
 
     tokio::spawn(async move {
         let mut write = write;
@@ -127,7 +129,7 @@ async fn subscribe_and_stream(
                                     // mass re-sync storm → stale-book zombies. Drop on
                                     // full; pulpo's sequence validation re-syncs the
                                     // affected symbol cleanly (self-healing), no reset.
-                                    match tx.try_send(json) {
+                                    match tx.try_send(WsFrame::Data(json)) {
                                         Ok(()) => {}
                                         Err(mpsc::error::TrySendError::Full(_)) => {
                                             dropped += 1;
@@ -155,7 +157,12 @@ async fn subscribe_and_stream(
                                 break;
                             }
                             Some(Err(e)) => {
-                                warn!("Binance WS error: {}", e);
+                                warn!(
+                                    streams = streams.len(),
+                                    first = streams.first().map(String::as_str).unwrap_or_default(),
+                                    "Binance WS error: {}",
+                                    e
+                                );
                                 break;
                             }
                             None => {
@@ -174,6 +181,13 @@ async fn subscribe_and_stream(
                         break;
                     }
                 }
+            }
+
+            // Отметка обрыва — после всех принятых кадров: шард объявит свои
+            // книги несшитыми. `send`, а не `try_send`: потерять отметку
+            // нельзя, а чтение сейчас всё равно стоит.
+            if tx.send(WsFrame::Disconnected).await.is_err() {
+                break 'outer;
             }
 
             // ---- reconnect with exponential back-off ----
@@ -233,7 +247,7 @@ pub async fn stream_orderbook(
     symbol: &Symbol,
 ) -> Result<BoxStream<OrderBook>> {
     let stream_name = format!("{}@depth@100ms", unified_to_binance(symbol).to_lowercase());
-    let raw = subscribe_and_stream(WS_URL, vec![stream_name]).await?;
+    let raw = ws_data(subscribe_and_stream(WS_URL, vec![stream_name]).await?);
 
     Ok(Box::pin(raw.filter_map(|json| async move {
         let raw: BinanceWsDepthRaw = serde_json::from_value(json).ok()?;
@@ -244,7 +258,7 @@ pub async fn stream_orderbook(
 /// Stream real-time trades for a single symbol.
 pub async fn stream_trades(_config: &ExchangeConfig, symbol: &Symbol) -> Result<BoxStream<Trade>> {
     let stream_name = format!("{}@trade", unified_to_binance(symbol).to_lowercase());
-    let raw = subscribe_and_stream(WS_URL, vec![stream_name]).await?;
+    let raw = ws_data(subscribe_and_stream(WS_URL, vec![stream_name]).await?);
 
     Ok(Box::pin(raw.filter_map(|json| async move {
         let raw: BinanceWsTradeRaw = serde_json::from_value(json).ok()?;
@@ -263,7 +277,7 @@ pub async fn stream_candles(
         unified_to_binance(symbol).to_lowercase(),
         interval_to_binance(interval)
     );
-    let raw = subscribe_and_stream(WS_URL, vec![stream_name]).await?;
+    let raw = ws_data(subscribe_and_stream(WS_URL, vec![stream_name]).await?);
 
     Ok(Box::pin(raw.filter_map(|json| async move {
         let raw: BinanceWsKlineMsg = serde_json::from_value(json).ok()?;
@@ -280,7 +294,8 @@ pub async fn stream_candles(
 /// Поддерживает локальный стакан per-symbol по стандартной схеме Binance:
 /// 1. Подписывается на `@depth@100ms` (diff-стрим).
 /// 2. На первый diff каждого символа — отправляет background REST GET
-///    `/api/v3/depth?limit=1000` через глобальный rate limiter.
+///    `/api/v3/depth?limit=<depth>` через глобальный rate limiter, ликвидные
+///    символы — первыми.
 /// 3. Буферизует входящие diff'ы до получения snapshot'а.
 /// 4. Валидирует sequence (Spot: `U <= lastUpdateId+1 <= u`).
 /// 5. После initial sync отдаёт полный snapshot top-1000 как `OrderBook`.
@@ -289,13 +304,18 @@ pub async fn stream_candles(
 /// 7. На разрывах sequence — re-sync: очистка локальной книги и новый REST
 ///    snapshot. После re-sync отдаётся diff между старой и новой книгой
 ///    (удалённые уровни как qty=0).
+/// 8. Обрыв соединения шарда — `BookEvent::Stale` всех его книг, разрыв
+///    sequence — `Stale` символа, purge — `BookEvent::Purge` (книга очищена,
+///    но не сшита). Следующий `Book` символа — книга снова сшита (цепочкой
+///    после реконнекта или ресинком).
 ///
 /// Автоматически шардит подписки на несколько WS-соединений
 /// (`MAX_STREAMS_PER_CONNECTION` потоков на соединение).
-pub async fn stream_orderbooks_combined(
+pub async fn stream_orderbook_events_combined(
     config: &ExchangeConfig,
     symbols: &[Symbol],
-) -> Result<BoxStream<OrderBook>> {
+    depth: SnapshotDepth,
+) -> Result<BoxStream<BookEvent>> {
     let all_streams: Vec<String> = symbols
         .iter()
         .map(|s| format!("{}@depth@100ms", unified_to_binance(s).to_lowercase()))
@@ -311,13 +331,13 @@ pub async fn stream_orderbooks_combined(
     }
 
     let rest = Arc::new(BinanceRest::new(config));
-    let (out_tx, out_rx) = mpsc::channel::<OrderBook>(8192);
+    let (out_tx, out_rx) = mpsc::channel::<BookEvent>(8192);
 
     for chunk in all_streams.chunks(MAX_STREAMS_PER_CONNECTION) {
         let raw = subscribe_and_stream(WS_URL, chunk.to_vec()).await?;
         let shard_tx = out_tx.clone();
         let shard_rest = rest.clone();
-        tokio::spawn(maintain_shard(raw, shard_tx, shard_rest));
+        tokio::spawn(maintain_shard(raw, shard_tx, shard_rest, depth));
     }
 
     Ok(Box::pin(ReceiverStream::new(out_rx)))
@@ -373,9 +393,10 @@ struct SnapshotMsg {
 /// Maintain loop одного WS-shard'а.
 /// Читает raw JSON events из WS, диспетчит REST snapshot'ы, эмитит OrderBook'и.
 async fn maintain_shard(
-    mut raw: BoxStream<serde_json::Value>,
-    out_tx: mpsc::Sender<OrderBook>,
+    mut raw: BoxStream<WsFrame<serde_json::Value>>,
+    out_tx: mpsc::Sender<BookEvent>,
     rest: Arc<BinanceRest>,
+    depth: SnapshotDepth,
 ) {
     let mut states: HashMap<Symbol, SymbolState> = HashMap::new();
     let (snap_tx, mut snap_rx) = mpsc::channel::<SnapshotMsg>(256);
@@ -391,14 +412,31 @@ async fn maintain_shard(
                 return;
             }
 
-            // 1. WS diff event.
+            // 1. WS diff event или отметка обрыва.
             ev = raw.next() => {
-                let Some(json) = ev else {
+                let Some(frame) = ev else {
                     debug!("Binance Spot maintain shard: ws stream ended");
                     return;
                 };
-                if let Err(e) = handle_ws_event(&json, &mut states, &out_tx, &rest, &snap_tx).await {
-                    debug!(error = %e, "binance spot ws event ignored");
+                match frame {
+                    WsFrame::Data(json) => {
+                        if let Err(e) = handle_ws_event(&json, &mut states, &out_tx, &rest, &snap_tx, depth).await {
+                            debug!(error = %e, "binance spot ws event ignored");
+                        }
+                    }
+                    WsFrame::Disconnected => {
+                        // Соединение шарда оборвалось: книги, которые он уже вёл, с этого момента
+                        // могут расходиться с биржей. Состояние не трогаем — после реконнекта книга
+                        // сшивается цепочкой `U`/`u` или ресинком по разрыву.
+                        let symbols = states.keys().cloned().collect();
+                        send_stale(
+                            &out_tx,
+                            ExchangeId::BinanceSpot,
+                            symbols,
+                            StaleReason::Disconnected,
+                        )
+                        .await;
+                    }
                 }
             }
 
@@ -413,9 +451,10 @@ async fn maintain_shard(
 async fn handle_ws_event(
     json: &serde_json::Value,
     states: &mut HashMap<Symbol, SymbolState>,
-    out_tx: &mpsc::Sender<OrderBook>,
+    out_tx: &mpsc::Sender<BookEvent>,
     rest: &Arc<BinanceRest>,
     snap_tx: &mpsc::Sender<SnapshotMsg>,
+    depth: SnapshotDepth,
 ) -> std::result::Result<(), &'static str> {
     // Combined-stream обёртка: { "stream": "...", "data": {...} }.
     let depth_json = json.get("data").unwrap_or(json);
@@ -444,7 +483,7 @@ async fn handle_ws_event(
         // Если bootstrap не запущен — запускаем.
         if !state.bootstrap_in_flight {
             state.bootstrap_in_flight = true;
-            spawn_bootstrap(symbol, rest.clone(), snap_tx.clone());
+            spawn_bootstrap(symbol, rest.clone(), snap_tx.clone(), depth);
         }
         return Ok(());
     }
@@ -481,9 +520,17 @@ async fn handle_ws_event(
             asks,
             event_time: raw.event_time,
         });
+        // До ресинка шард по символу молчит — книга потребителя не сшита.
+        send_stale(
+            out_tx,
+            ExchangeId::BinanceSpot,
+            vec![symbol.clone()],
+            StaleReason::SequenceGap,
+        )
+        .await;
         if !state.bootstrap_in_flight {
             state.bootstrap_in_flight = true;
-            spawn_bootstrap(symbol, rest.clone(), snap_tx.clone());
+            spawn_bootstrap(symbol, rest.clone(), snap_tx.clone(), depth);
         }
         return Ok(());
     }
@@ -504,14 +551,14 @@ async fn handle_ws_event(
         timestamp_ms: raw.event_time,
         sequence: Some(raw.last_update_id),
     };
-    let _ = out_tx.send(ob).await;
+    let _ = out_tx.send(BookEvent::Book(ob)).await;
     Ok(())
 }
 
 async fn handle_snapshot(
     snap: SnapshotMsg,
     states: &mut HashMap<Symbol, SymbolState>,
-    out_tx: &mpsc::Sender<OrderBook>,
+    out_tx: &mpsc::Sender<BookEvent>,
 ) {
     let Some(state) = states.get_mut(&snap.symbol) else {
         return;
@@ -606,7 +653,9 @@ async fn handle_snapshot(
                     timestamp_ms: 0,
                     sequence: Some(prev_book.last_update_id),
                 };
-                let _ = out_tx.send(ob).await;
+                // Purge, а не Book: книга очищена, но не сшита — `Stale` разрыва
+                // уже отправлен, сшитой её сделает следующий успешный ресинк.
+                let _ = out_tx.send(BookEvent::Purge(ob)).await;
             }
             // Потребитель книгу снял — книга гейтвея тоже пуста, но с прежним
             // номером: следующий успешный снимок пойдёт веткой ресинка, и
@@ -656,12 +705,18 @@ async fn handle_snapshot(
             .book
             .to_orderbook(ExchangeId::BinanceSpot, snap.symbol.clone(), ts, TOP_LEVELS)
     };
-    let _ = out_tx.send(ob).await;
+    let _ = out_tx.send(BookEvent::Book(ob)).await;
 }
 
 /// Запуск background task'а для REST snapshot'а одного символа.
-/// Использует глобальный rate limiter, retry на ошибки.
-fn spawn_bootstrap(symbol: Symbol, rest: Arc<BinanceRest>, snap_tx: mpsc::Sender<SnapshotMsg>) {
+/// Использует глобальный rate limiter (ликвидные символы — первыми), retry
+/// на ошибки.
+fn spawn_bootstrap(
+    symbol: Symbol,
+    rest: Arc<BinanceRest>,
+    snap_tx: mpsc::Sender<SnapshotMsg>,
+    depth: SnapshotDepth,
+) {
     tokio::spawn(async move {
         let mut backoff = Duration::from_secs(1);
         loop {
@@ -669,12 +724,13 @@ fn spawn_bootstrap(symbol: Symbol, rest: Arc<BinanceRest>, snap_tx: mpsc::Sender
             if snap_tx.is_closed() {
                 return;
             }
-            spot_limiter().acquire(DEPTH_WEIGHT).await;
+            let rank = spot_ranks(&rest).await.rank(&symbol);
+            spot_limiter().acquire(depth.spot_weight(), rank).await;
             // Пока стояли в очереди лимитера, шард мог выйти — не тратим вес.
             if snap_tx.is_closed() {
                 return;
             }
-            match rest.orderbook(&symbol, 1000).await {
+            match rest.orderbook(&symbol, depth.limit()).await {
                 Ok(ob) => {
                     let bids: Vec<(Decimal, Decimal)> =
                         ob.bids.iter().map(|l| (l.price, l.qty)).collect();
@@ -735,7 +791,7 @@ pub async fn stream_trades_combined(
 
     let mut select_all = futures::stream::SelectAll::new();
     for chunk in all_streams.chunks(MAX_STREAMS_PER_CONNECTION) {
-        let raw = subscribe_and_stream(WS_URL, chunk.to_vec()).await?;
+        let raw = ws_data(subscribe_and_stream(WS_URL, chunk.to_vec()).await?);
         let mapped: BoxStream<Trade> = Box::pin(raw.filter_map(|json| async move {
             let trade_json = json.get("data").cloned().unwrap_or(json);
             let raw: BinanceWsTradeRaw = serde_json::from_value(trade_json).ok()?;
@@ -785,22 +841,80 @@ mod resync_tests {
         st.buffer.push_back(diff(996, 1003)); // перекрывает 1001
         st.buffer.push_back(diff(1004, 1006));
         let mut states = HashMap::from([(sol(), st)]);
-        let (out_tx, _out_rx) = mpsc::channel::<OrderBook>(16);
+        let (out_tx, _out_rx) = mpsc::channel::<BookEvent>(16);
         handle_snapshot(snapshot(), &mut states, &out_tx).await;
         let book = &states[&sol()].book;
         assert!(book.ready);
         assert_eq!(book.last_update_id, 1006);
     }
 
-    /// Зеркало потребителя: применяет все эмиты гейтвея как дифы.
-    fn drain_into(mirror: &mut LocalOrderBook, out_rx: &mut mpsc::Receiver<OrderBook>) {
-        while let Ok(ob) = out_rx.try_recv() {
-            mirror.apply_diff(
-                ob.bids.iter().map(|l| (l.price, l.qty)),
-                ob.asks.iter().map(|l| (l.price, l.qty)),
-                ob.sequence.unwrap_or(0),
-            );
+    /// Зеркало потребителя: применяет все эмиты гейтвея как дифы; возвращает
+    /// всё принятое по порядку.
+    fn drain_into(
+        mirror: &mut LocalOrderBook,
+        out_rx: &mut mpsc::Receiver<BookEvent>,
+    ) -> Vec<BookEvent> {
+        let mut events = Vec::new();
+        while let Ok(event) = out_rx.try_recv() {
+            if let BookEvent::Book(ob) | BookEvent::Purge(ob) = &event {
+                mirror.apply_diff(
+                    ob.bids.iter().map(|l| (l.price, l.qty)),
+                    ob.asks.iter().map(|l| (l.price, l.qty)),
+                    ob.sequence.unwrap_or(0),
+                );
+            }
+            events.push(event);
         }
+        events
+    }
+
+    fn depth(first: u64, last: u64) -> serde_json::Value {
+        serde_json::json!({
+            "e": "depthUpdate", "E": 1, "s": "SOLUSDT",
+            "U": first, "u": last,
+            "b": [["70", "2"]], "a": []
+        })
+    }
+
+    /// Ожидаемая отметка `Stale` одного символа.
+    fn assert_stale(event: Option<BookEvent>, reason: StaleReason) {
+        match event {
+            Some(BookEvent::Stale {
+                symbols,
+                reason: got,
+                ..
+            }) => {
+                assert_eq!(symbols, vec![sol()]);
+                assert_eq!(got, reason);
+            }
+            other => panic!("ждали Stale({reason:?}), пришло {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn sequence_gap_marks_book_stale_before_any_emit() {
+        let mut states = HashMap::from([(sol(), SymbolState::new())]);
+        let (out_tx, mut out_rx) = mpsc::channel::<BookEvent>(16);
+        handle_snapshot(snapshot(), &mut states, &out_tx).await;
+        assert!(matches!(out_rx.try_recv(), Ok(BookEvent::Book(_))));
+        // Канал снапшотов закрыт — ресинк не ходит в сеть.
+        let rest = Arc::new(BinanceRest::new(&ExchangeConfig::default()));
+        let (snap_tx, snap_rx) = mpsc::channel::<SnapshotMsg>(1);
+        drop(snap_rx);
+        // Книга на 1000, событие начинается с 1005 — дыра.
+        handle_ws_event(
+            &depth(1005, 1008),
+            &mut states,
+            &out_tx,
+            &rest,
+            &snap_tx,
+            SnapshotDepth::default(),
+        )
+        .await
+        .unwrap();
+        assert!(!states[&sol()].book.ready);
+        assert_stale(out_rx.try_recv().ok(), StaleReason::SequenceGap);
+        assert!(out_rx.try_recv().is_err(), "книга эмитнута до ресинка");
     }
 
     /// Регрессия: после purge (три несшитых снимка подряд) потребитель снял
@@ -811,31 +925,58 @@ mod resync_tests {
     #[tokio::test]
     async fn regression_resync_after_purge_restores_consumer_book() {
         let mut states = HashMap::from([(sol(), SymbolState::new())]);
-        let (out_tx, mut out_rx) = mpsc::channel::<OrderBook>(64);
+        let (out_tx, mut out_rx) = mpsc::channel::<BookEvent>(64);
         let mut mirror = LocalOrderBook::new();
         handle_snapshot(snapshot(), &mut states, &out_tx).await;
         drain_into(&mut mirror, &mut out_rx);
         assert!(!mirror.asks.is_empty());
 
-        states.get_mut(&sol()).expect("symbol state").book.ready = false;
+        // Книга не сшита по настоящему разрыву: на 1000, событие с 1005
+        // (канал снапшотов закрыт — ресинк не ходит в сеть).
+        let rest = Arc::new(BinanceRest::new(&ExchangeConfig::default()));
+        let (snap_tx, snap_rx) = mpsc::channel::<SnapshotMsg>(1);
+        drop(snap_rx);
+        handle_ws_event(
+            &depth(1005, 1008),
+            &mut states,
+            &out_tx,
+            &rest,
+            &snap_tx,
+            SnapshotDepth::default(),
+        )
+        .await
+        .unwrap();
         for _ in 0..PURGE_AFTER_FAILURES {
             let st = states.get_mut(&sol()).expect("symbol state");
             st.buffer.push_back(diff(996, 1003));
             st.buffer.push_back(diff(1008, 1010));
             handle_snapshot(snapshot(), &mut states, &out_tx).await;
         }
-        drain_into(&mut mirror, &mut out_rx);
+        let events = drain_into(&mut mirror, &mut out_rx);
         assert!(
             mirror.bids.is_empty() && mirror.asks.is_empty(),
             "purge снял книгу у потребителя"
         );
+        // Контракт: Stale разрыва, затем Purge — книга очищена, но не сшита.
+        assert!(
+            matches!(
+                events.as_slice(),
+                [BookEvent::Stale { .. }, BookEvent::Purge(_)]
+            ),
+            "ждали [Stale, Purge], пришло {events:?}"
+        );
+        assert_stale(events.into_iter().next(), StaleReason::SequenceGap);
 
         let same_book = SnapshotMsg {
             last_update_id: 2000,
             ..snapshot()
         };
         handle_snapshot(same_book, &mut states, &out_tx).await;
-        drain_into(&mut mirror, &mut out_rx);
+        let events = drain_into(&mut mirror, &mut out_rx);
+        assert!(
+            matches!(events.as_slice(), [BookEvent::Book(_)]),
+            "ресинк — Book: книга снова сшита, пришло {events:?}"
+        );
         let book = &states[&sol()].book;
         assert!(book.ready);
         assert_eq!(
@@ -852,10 +993,46 @@ mod resync_tests {
         // 1004..1007 потерян — следующее событие начинается с 1008.
         st.buffer.push_back(diff(1008, 1010));
         let mut states = HashMap::from([(sol(), st)]);
-        let (out_tx, _out_rx) = mpsc::channel::<OrderBook>(16);
+        let (out_tx, _out_rx) = mpsc::channel::<BookEvent>(16);
         handle_snapshot(snapshot(), &mut states, &out_tx).await;
         let st = &states[&sol()];
         assert!(!st.book.ready, "дыра внутри буфера легла в книгу");
         assert_eq!(st.failed_bootstraps, 1);
+    }
+}
+
+#[cfg(test)]
+mod disconnect_tests {
+    //! Отметка обрыва в сыром канале: сервер отдал кадр и закрыл
+    //! соединение — стрим даёт кадр, затем `WsFrame::Disconnected`.
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn closed_connection_yields_data_then_disconnect_mark() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            ws.send(Message::text(r#"{"e":"depthUpdate"}"#))
+                .await
+                .unwrap();
+            ws.close(None).await.unwrap();
+            // Реконнект клиента повиснет в очереди accept — тесту он не нужен.
+            std::future::pending::<()>().await;
+        });
+
+        let mut stream = subscribe_and_stream(&format!("ws://{addr}"), Vec::new())
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("первый кадр не пришёл");
+        assert!(matches!(first, Some(WsFrame::Data(_))));
+        let mark = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("отметка обрыва не пришла");
+        assert!(matches!(mark, Some(WsFrame::Disconnected)));
     }
 }

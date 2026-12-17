@@ -1,6 +1,8 @@
 use crate::futures::mapper::*;
 use crate::futures::rest::BinanceFuturesRest;
+use crate::liquidity::futures_ranks;
 use crate::rate_limit::futures_limiter;
+use crate::SnapshotDepth;
 use futures::{SinkExt, StreamExt};
 use gateway_core::*;
 use rust_decimal::Decimal;
@@ -24,14 +26,16 @@ const MAX_BUFFER: usize = 16384;
 /// downstream снял зомби, вместо того чтобы показывать их до следующего
 /// успешного re-sync (на горячих символах — минуты).
 const PURGE_AFTER_FAILURES: u32 = 3;
-/// `/fapi/v1/depth?limit=1000` weight.
-const DEPTH_WEIGHT: u32 = 20;
 
-const WS_URL: &str = "wss://fstream.binance.com/ws";
-const COMBINED_WS_URL: &str = "wss://fstream.binance.com/stream";
+/// Routed-адреса: старые `wss://fstream.binance.com/ws` и `/stream` Binance
+/// вывела 2026-04-23 — markPrice, kline и forceOrder на них молчат. Depth и
+/// сырой `@trade` — на `/public`, остальные рыночные стримы — на `/market`.
+const WS_URL: &str = "wss://fstream.binance.com/public/ws";
+const COMBINED_WS_URL: &str = "wss://fstream.binance.com/public/stream";
+const MARKET_WS_URL: &str = "wss://fstream.binance.com/market/ws";
 
 /// Maximum number of streams per single WebSocket connection.
-/// Binance allows up to 200 but we stay well below the limit
+/// Binance allows up to 1024 but we stay well below the limit
 /// to avoid connection resets caused by excessive data throughput.
 const MAX_STREAMS_PER_CONNECTION: usize = 100;
 
@@ -48,10 +52,13 @@ const MAX_STREAMS_PER_CONNECTION: usize = 100;
 ///
 /// The connection is automatically re-established with exponential back-off
 /// whenever the remote side disconnects.
+///
+/// Кадры идут как `WsFrame::Data`; на каждом обрыве, перед реконнектом, —
+/// одна отметка `WsFrame::Disconnected` (стримам без книг — `ws_data`).
 async fn subscribe_and_stream(
     url: &str,
     streams: Vec<String>,
-) -> Result<BoxStream<serde_json::Value>> {
+) -> Result<BoxStream<WsFrame<serde_json::Value>>> {
     subscribe_and_stream_with(url, streams, WS_READ_IDLE_TIMEOUT).await
 }
 
@@ -61,7 +68,7 @@ async fn subscribe_and_stream_with(
     url: &str,
     streams: Vec<String>,
     idle_timeout: Duration,
-) -> Result<BoxStream<serde_json::Value>> {
+) -> Result<BoxStream<WsFrame<serde_json::Value>>> {
     let url = url.to_string();
 
     let (ws_stream, _) =
@@ -93,7 +100,7 @@ async fn subscribe_and_stream_with(
     // 8192→32768 (C): больше запас Layer-1 relief-клапана до дропа depth-фрейма
     // при стале downstream. Дроп само-лечится через re-sync, но реже = меньше
     // транзиторных зомби.
-    let (tx, rx) = mpsc::channel::<serde_json::Value>(32768);
+    let (tx, rx) = mpsc::channel::<WsFrame<serde_json::Value>>(32768);
 
     tokio::spawn(async move {
         let mut write = write;
@@ -134,7 +141,7 @@ async fn subscribe_and_stream_with(
                                     // zombies. Drop on full instead: pulpo's own sequence
                                     // validation turns a dropped diff into a clean
                                     // per-symbol re-sync (self-healing), no reset.
-                                    match tx.try_send(json) {
+                                    match tx.try_send(WsFrame::Data(json)) {
                                         Ok(()) => {}
                                         Err(mpsc::error::TrySendError::Full(_)) => {
                                             dropped += 1;
@@ -162,7 +169,12 @@ async fn subscribe_and_stream_with(
                                 break;
                             }
                             Some(Err(e)) => {
-                                warn!("Binance Futures WS error: {}", e);
+                                warn!(
+                                    streams = streams.len(),
+                                    first = streams.first().map(String::as_str).unwrap_or_default(),
+                                    "Binance Futures WS error: {}",
+                                    e
+                                );
                                 break;
                             }
                             None => {
@@ -181,6 +193,13 @@ async fn subscribe_and_stream_with(
                         break;
                     }
                 }
+            }
+
+            // Отметка обрыва — после всех принятых кадров: шард объявит свои
+            // книги несшитыми. `send`, а не `try_send`: потерять отметку
+            // нельзя, а чтение сейчас всё равно стоит.
+            if tx.send(WsFrame::Disconnected).await.is_err() {
+                break 'outer;
             }
 
             // ---- reconnect with exponential back-off ----
@@ -240,7 +259,7 @@ pub async fn stream_orderbook(
     symbol: &Symbol,
 ) -> Result<BoxStream<OrderBook>> {
     let stream_name = format!("{}@depth@100ms", unified_to_binance(symbol).to_lowercase());
-    let raw = subscribe_and_stream(WS_URL, vec![stream_name]).await?;
+    let raw = ws_data(subscribe_and_stream(WS_URL, vec![stream_name]).await?);
 
     Ok(Box::pin(raw.filter_map(|json| async move {
         let raw: BinanceFuturesWsDepthRaw = serde_json::from_value(json).ok()?;
@@ -254,7 +273,7 @@ pub async fn stream_trades(
     symbol: &Symbol,
 ) -> Result<BoxStream<Trade>> {
     let stream_name = format!("{}@trade", unified_to_binance(symbol).to_lowercase());
-    let raw = subscribe_and_stream(WS_URL, vec![stream_name]).await?;
+    let raw = ws_data(subscribe_and_stream(WS_URL, vec![stream_name]).await?);
 
     Ok(Box::pin(raw.filter_map(|json| async move {
         let raw: BinanceFuturesWsTradeRaw = serde_json::from_value(json).ok()?;
@@ -273,7 +292,7 @@ pub async fn stream_candles(
         unified_to_binance(symbol).to_lowercase(),
         interval_to_binance(interval)
     );
-    let raw = subscribe_and_stream(WS_URL, vec![stream_name]).await?;
+    let raw = ws_data(subscribe_and_stream(MARKET_WS_URL, vec![stream_name]).await?);
 
     Ok(Box::pin(raw.filter_map(|json| async move {
         let raw: BinanceFuturesWsKlineMsg = serde_json::from_value(json).ok()?;
@@ -290,7 +309,7 @@ pub async fn stream_mark_price(
         "{}@markPrice@1s",
         unified_to_binance(symbol).to_lowercase()
     );
-    let raw = subscribe_and_stream(WS_URL, vec![stream_name]).await?;
+    let raw = ws_data(subscribe_and_stream(MARKET_WS_URL, vec![stream_name]).await?);
 
     Ok(Box::pin(raw.filter_map(|json| async move {
         let raw: BinanceWsMarkPriceRaw = serde_json::from_value(json).ok()?;
@@ -307,7 +326,7 @@ pub async fn stream_liquidations(
         "{}@forceOrder",
         unified_to_binance(symbol).to_lowercase()
     );
-    let raw = subscribe_and_stream(WS_URL, vec![stream_name]).await?;
+    let raw = ws_data(subscribe_and_stream(MARKET_WS_URL, vec![stream_name]).await?);
 
     Ok(Box::pin(raw.filter_map(|json| async move {
         let raw: BinanceWsForceOrderMsg = serde_json::from_value(json).ok()?;
@@ -321,13 +340,14 @@ pub async fn stream_liquidations(
 
 /// Stream consistent top-1000 order-book updates for Binance Futures.
 ///
-/// Аналог `spot::ws::stream_orderbooks_combined`, но с Futures-семантикой
-/// sequence id: для каждого diff-события `pu` должен равняться `u` из
-/// предыдущего события. Расхождение → re-sync.
-pub async fn stream_orderbooks_combined(
+/// Аналог `spot::ws::stream_orderbook_events_combined`, но с
+/// Futures-семантикой sequence id: для каждого diff-события `pu` должен
+/// равняться `u` из предыдущего события. Расхождение → re-sync.
+pub async fn stream_orderbook_events_combined(
     config: &ExchangeConfig,
     symbols: &[Symbol],
-) -> Result<BoxStream<OrderBook>> {
+    depth: SnapshotDepth,
+) -> Result<BoxStream<BookEvent>> {
     let all_streams: Vec<String> = symbols
         .iter()
         .map(|s| format!("{}@depth@100ms", unified_to_binance(s).to_lowercase()))
@@ -343,13 +363,13 @@ pub async fn stream_orderbooks_combined(
     }
 
     let rest = Arc::new(BinanceFuturesRest::new(config));
-    let (out_tx, out_rx) = mpsc::channel::<OrderBook>(8192);
+    let (out_tx, out_rx) = mpsc::channel::<BookEvent>(8192);
 
     for chunk in all_streams.chunks(MAX_STREAMS_PER_CONNECTION) {
         let raw = subscribe_and_stream(COMBINED_WS_URL, chunk.to_vec()).await?;
         let shard_tx = out_tx.clone();
         let shard_rest = rest.clone();
-        tokio::spawn(maintain_shard(raw, shard_tx, shard_rest));
+        tokio::spawn(maintain_shard(raw, shard_tx, shard_rest, depth));
     }
 
     Ok(Box::pin(ReceiverStream::new(out_rx)))
@@ -403,9 +423,10 @@ struct SnapshotMsg {
 }
 
 async fn maintain_shard(
-    mut raw: BoxStream<serde_json::Value>,
-    out_tx: mpsc::Sender<OrderBook>,
+    mut raw: BoxStream<WsFrame<serde_json::Value>>,
+    out_tx: mpsc::Sender<BookEvent>,
     rest: Arc<BinanceFuturesRest>,
+    depth: SnapshotDepth,
 ) {
     let mut states: HashMap<Symbol, SymbolState> = HashMap::new();
     let (snap_tx, mut snap_rx) = mpsc::channel::<SnapshotMsg>(256);
@@ -421,12 +442,29 @@ async fn maintain_shard(
                 return;
             }
             ev = raw.next() => {
-                let Some(json) = ev else {
+                let Some(frame) = ev else {
                     debug!("Binance Futures maintain shard: ws stream ended");
                     return;
                 };
-                if let Err(e) = handle_ws_event(&json, &mut states, &out_tx, &rest, &snap_tx).await {
-                    debug!(error = %e, "binance futures ws event ignored");
+                match frame {
+                    WsFrame::Data(json) => {
+                        if let Err(e) = handle_ws_event(&json, &mut states, &out_tx, &rest, &snap_tx, depth).await {
+                            debug!(error = %e, "binance futures ws event ignored");
+                        }
+                    }
+                    WsFrame::Disconnected => {
+                        // Соединение шарда оборвалось: книги, которые он уже вёл, с этого момента
+                        // могут расходиться с биржей. Состояние не трогаем — после реконнекта книга
+                        // сшивается цепочкой `pu` или ресинком по разрыву.
+                        let symbols = states.keys().cloned().collect();
+                        send_stale(
+                            &out_tx,
+                            ExchangeId::BinanceFutures,
+                            symbols,
+                            StaleReason::Disconnected,
+                        )
+                        .await;
+                    }
                 }
             }
             Some(snap) = snap_rx.recv() => {
@@ -439,9 +477,10 @@ async fn maintain_shard(
 async fn handle_ws_event(
     json: &serde_json::Value,
     states: &mut HashMap<Symbol, SymbolState>,
-    out_tx: &mpsc::Sender<OrderBook>,
+    out_tx: &mpsc::Sender<BookEvent>,
     rest: &Arc<BinanceFuturesRest>,
     snap_tx: &mpsc::Sender<SnapshotMsg>,
+    depth: SnapshotDepth,
 ) -> std::result::Result<(), &'static str> {
     let depth_json = json.get("data").unwrap_or(json);
     let raw: BinanceFuturesWsDepthRaw = serde_json::from_value(depth_json.clone())
@@ -468,7 +507,7 @@ async fn handle_ws_event(
         }
         if !state.bootstrap_in_flight {
             state.bootstrap_in_flight = true;
-            spawn_bootstrap(symbol, rest.clone(), snap_tx.clone());
+            spawn_bootstrap(symbol, rest.clone(), snap_tx.clone(), depth);
         }
         return Ok(());
     }
@@ -514,9 +553,17 @@ async fn handle_ws_event(
             asks,
             event_time: raw.event_time,
         });
+        // До ресинка шард по символу молчит — книга потребителя не сшита.
+        send_stale(
+            out_tx,
+            ExchangeId::BinanceFutures,
+            vec![symbol.clone()],
+            StaleReason::SequenceGap,
+        )
+        .await;
         if !state.bootstrap_in_flight {
             state.bootstrap_in_flight = true;
-            spawn_bootstrap(symbol, rest.clone(), snap_tx.clone());
+            spawn_bootstrap(symbol, rest.clone(), snap_tx.clone(), depth);
         }
         return Ok(());
     }
@@ -536,14 +583,14 @@ async fn handle_ws_event(
         timestamp_ms: raw.event_time,
         sequence: Some(raw.last_update_id),
     };
-    let _ = out_tx.send(ob).await;
+    let _ = out_tx.send(BookEvent::Book(ob)).await;
     Ok(())
 }
 
 async fn handle_snapshot(
     snap: SnapshotMsg,
     states: &mut HashMap<Symbol, SymbolState>,
-    out_tx: &mpsc::Sender<OrderBook>,
+    out_tx: &mpsc::Sender<BookEvent>,
 ) {
     let Some(state) = states.get_mut(&snap.symbol) else {
         return;
@@ -632,7 +679,9 @@ async fn handle_snapshot(
                     timestamp_ms: 0,
                     sequence: Some(prev_book.last_update_id),
                 };
-                let _ = out_tx.send(ob).await;
+                // Purge, а не Book: книга очищена, но не сшита — `Stale` разрыва
+                // уже отправлен, сшитой её сделает следующий успешный ресинк.
+                let _ = out_tx.send(BookEvent::Purge(ob)).await;
             }
             // Потребитель книгу снял — книга гейтвея тоже пуста, но с прежним
             // номером: следующий успешный снимок пойдёт веткой ресинка, и
@@ -681,13 +730,14 @@ async fn handle_snapshot(
             TOP_LEVELS,
         )
     };
-    let _ = out_tx.send(ob).await;
+    let _ = out_tx.send(BookEvent::Book(ob)).await;
 }
 
 fn spawn_bootstrap(
     symbol: Symbol,
     rest: Arc<BinanceFuturesRest>,
     snap_tx: mpsc::Sender<SnapshotMsg>,
+    depth: SnapshotDepth,
 ) {
     tokio::spawn(async move {
         let mut backoff = Duration::from_secs(1);
@@ -696,12 +746,13 @@ fn spawn_bootstrap(
             if snap_tx.is_closed() {
                 return;
             }
-            futures_limiter().acquire(DEPTH_WEIGHT).await;
+            let rank = futures_ranks(&rest).await.rank(&symbol);
+            futures_limiter().acquire(depth.futures_weight(), rank).await;
             // Пока стояли в очереди лимитера, шард мог выйти — не тратим вес.
             if snap_tx.is_closed() {
                 return;
             }
-            match rest.orderbook(&symbol, 1000).await {
+            match rest.orderbook(&symbol, depth.limit()).await {
                 Ok(ob) => {
                     let bids: Vec<(Decimal, Decimal)> =
                         ob.bids.iter().map(|l| (l.price, l.qty)).collect();
@@ -743,7 +794,7 @@ fn parse_level(raw: &[String; 2]) -> Option<(Decimal, Decimal)> {
 /// sharding subscriptions across several WebSocket connections to stay
 /// within Binance limits and avoid connection resets.
 ///
-/// Uses the `/stream` endpoint with SUBSCRIBE method instead of URL query
+/// Uses the `/public/stream` endpoint with SUBSCRIBE method instead of URL query
 /// params to avoid URL-length issues with many symbols.
 pub async fn stream_trades_combined(
     _config: &ExchangeConfig,
@@ -765,7 +816,7 @@ pub async fn stream_trades_combined(
 
     let mut select_all = futures::stream::SelectAll::new();
     for chunk in all_streams.chunks(MAX_STREAMS_PER_CONNECTION) {
-        let raw = subscribe_and_stream(COMBINED_WS_URL, chunk.to_vec()).await?;
+        let raw = ws_data(subscribe_and_stream(COMBINED_WS_URL, chunk.to_vec()).await?);
         let mapped: BoxStream<Trade> = Box::pin(raw.filter_map(|json| async move {
             let data = json.get("data")?.clone();
             let raw: BinanceFuturesWsTradeRaw = serde_json::from_value(data).ok()?;
@@ -814,7 +865,7 @@ mod resync_tests {
         let mut states: HashMap<Symbol, SymbolState> = HashMap::new();
         states.insert(ston(), stale_state(1000));
 
-        let (out_tx, mut out_rx) = mpsc::channel::<OrderBook>(16);
+        let (out_tx, mut out_rx) = mpsc::channel::<BookEvent>(16);
 
         // Fresh REST: wall is gone from 1.7638 (only dust left), real 460k
         // now sits at 1.7650.
@@ -837,7 +888,11 @@ mod resync_tests {
         assert!(book.ready);
 
         // And downstream got a diff that carries the correction for 1.7638.
-        let ob = out_rx.try_recv().expect("expected a re-sync diff emit");
+        let ob = out_rx
+            .try_recv()
+            .ok()
+            .and_then(BookEvent::book)
+            .expect("expected a re-sync diff emit");
         let corrected = ob.asks.iter().find(|l| l.price == dec!(1.7638));
         assert_eq!(
             corrected.map(|l| l.qty),
@@ -876,7 +931,7 @@ mod resync_tests {
         });
         states.insert(ston(), st);
 
-        let (out_tx, mut out_rx) = mpsc::channel::<OrderBook>(16);
+        let (out_tx, mut out_rx) = mpsc::channel::<BookEvent>(16);
 
         // Fresh REST that WOULD have corrected the wall — but it's discarded.
         let snap = SnapshotMsg {
@@ -903,13 +958,31 @@ mod resync_tests {
     }
 
     /// Зеркало потребителя: применяет все эмиты гейтвея как дифы.
-    fn drain_into(mirror: &mut LocalOrderBook, out_rx: &mut mpsc::Receiver<OrderBook>) {
-        while let Ok(ob) = out_rx.try_recv() {
+    fn drain_into(mirror: &mut LocalOrderBook, out_rx: &mut mpsc::Receiver<BookEvent>) {
+        while let Ok(event) = out_rx.try_recv() {
+            let Some(ob) = event.book() else {
+                continue;
+            };
             mirror.apply_diff(
                 ob.bids.iter().map(|l| (l.price, l.qty)),
                 ob.asks.iter().map(|l| (l.price, l.qty)),
                 ob.sequence.unwrap_or(0),
             );
+        }
+    }
+
+    /// Ожидаемая отметка `Stale` одного символа.
+    fn assert_stale(event: Option<BookEvent>, reason: StaleReason) {
+        match event {
+            Some(BookEvent::Stale {
+                symbols,
+                reason: got,
+                ..
+            }) => {
+                assert_eq!(symbols, vec![ston()]);
+                assert_eq!(got, reason);
+            }
+            other => panic!("ждали Stale({reason:?}), пришло {other:?}"),
         }
     }
 
@@ -927,7 +1000,7 @@ mod resync_tests {
             asks: vec![(dec!(1.7594), dec!(514.1)), (dec!(1.7650), dec!(459812.7))],
         };
         let mut states = HashMap::from([(ston(), SymbolState::new())]);
-        let (out_tx, mut out_rx) = mpsc::channel::<OrderBook>(64);
+        let (out_tx, mut out_rx) = mpsc::channel::<BookEvent>(64);
         let mut mirror = LocalOrderBook::new();
         handle_snapshot(same_book(1000), &mut states, &out_tx).await;
         drain_into(&mut mirror, &mut out_rx);
@@ -977,12 +1050,37 @@ mod resync_tests {
     /// be minutes away on a hot symbol.
     #[tokio::test]
     async fn resync_purges_stale_book_after_repeated_failures() {
-        let mut states: HashMap<Symbol, SymbolState> = HashMap::new();
-        states.insert(ston(), stale_state(1000));
+        let mut states = HashMap::from([(ston(), SymbolState::new())]);
+        let (out_tx, mut out_rx) = mpsc::channel::<BookEvent>(16);
+        // Книга со стенкой 1.7638 сшита на 1000 и уходит в ресинк настоящим
+        // разрывом (канал снапшотов закрыт — ресинк не ходит в сеть).
+        let wall = SnapshotMsg {
+            symbol: ston(),
+            last_update_id: 1000,
+            bids: vec![(dec!(1.7593), dec!(372.7))],
+            asks: vec![(dec!(1.7594), dec!(514.1)), (dec!(1.7638), dec!(476833.3))],
+        };
+        handle_snapshot(wall, &mut states, &out_tx).await;
+        assert!(matches!(out_rx.try_recv(), Ok(BookEvent::Book(_))));
+        let rest = Arc::new(BinanceFuturesRest::new(&ExchangeConfig::default()));
+        let (snap_tx, snap_rx) = mpsc::channel::<SnapshotMsg>(1);
+        drop(snap_rx);
+        let gap = serde_json::json!({
+            "e": "depthUpdate", "E": 1, "s": "TONUSDT",
+            "U": 1003, "u": 1008, "pu": 1002, "b": [], "a": []
+        });
+        handle_ws_event(
+            &gap,
+            &mut states,
+            &out_tx,
+            &rest,
+            &snap_tx,
+            SnapshotDepth::default(),
+        )
+        .await
+        .unwrap();
 
-        let (out_tx, mut out_rx) = mpsc::channel::<OrderBook>(16);
-
-        let mut purge: Option<OrderBook> = None;
+        let mut events = Vec::new();
         for _ in 0..PURGE_AFTER_FAILURES {
             // Re-arm a broken buffer each round (handle_snapshot clears it on fail).
             {
@@ -1012,12 +1110,19 @@ mod resync_tests {
                 asks: vec![(dec!(1.7638), dec!(3141.9))],
             };
             handle_snapshot(snap, &mut states, &out_tx).await;
-            while let Ok(ob) = out_rx.try_recv() {
-                purge = Some(ob);
+            while let Ok(event) = out_rx.try_recv() {
+                events.push(event);
             }
         }
 
-        let purge = purge.expect("expected a purge emit after repeated failures");
+        // Контракт: Stale разрыва, затем Purge — книга очищена, но не сшита.
+        let [stale, purge]: [BookEvent; 2] = events
+            .try_into()
+            .expect("expected the gap Stale and a purge after repeated failures");
+        assert_stale(Some(stale), StaleReason::SequenceGap);
+        let BookEvent::Purge(purge) = purge else {
+            panic!("после проваленных ресинков ждали Purge, пришло {purge:?}");
+        };
         let level = purge
             .asks
             .iter()
@@ -1057,14 +1162,14 @@ mod first_event_tests {
     /// чтобы re-sync не ходил в сеть (spawn_bootstrap сразу выходит).
     async fn ready_on_snapshot() -> (
         HashMap<Symbol, SymbolState>,
-        mpsc::Sender<OrderBook>,
-        mpsc::Receiver<OrderBook>,
+        mpsc::Sender<BookEvent>,
+        mpsc::Receiver<BookEvent>,
         Arc<BinanceFuturesRest>,
         mpsc::Sender<SnapshotMsg>,
     ) {
         let mut states: HashMap<Symbol, SymbolState> = HashMap::new();
         states.insert(ston(), SymbolState::new());
-        let (out_tx, mut out_rx) = mpsc::channel::<OrderBook>(16);
+        let (out_tx, mut out_rx) = mpsc::channel::<BookEvent>(16);
         let snap = SnapshotMsg {
             symbol: ston(),
             last_update_id: 1000,
@@ -1090,6 +1195,7 @@ mod first_event_tests {
             &out_tx,
             &rest,
             &snap_tx,
+            SnapshotDepth::default(),
         )
         .await
         .unwrap();
@@ -1100,7 +1206,10 @@ mod first_event_tests {
         );
         assert_eq!(st.resync_count, 0);
         assert_eq!(st.book.last_update_id, 1005);
-        assert!(out_rx.try_recv().is_ok(), "первое событие не отдано вниз");
+        assert!(
+            matches!(out_rx.try_recv(), Ok(BookEvent::Book(_))),
+            "первое событие не отдано вниз"
+        );
         // Дальше — обычная цепочка pu == u предыдущего.
         handle_ws_event(
             &depth(1006, 1010, 1005),
@@ -1108,6 +1217,7 @@ mod first_event_tests {
             &out_tx,
             &rest,
             &snap_tx,
+            SnapshotDepth::default(),
         )
         .await
         .unwrap();
@@ -1118,7 +1228,7 @@ mod first_event_tests {
 
     #[tokio::test]
     async fn real_gap_after_snapshot_still_resyncs() {
-        let (mut states, out_tx, _out_rx, rest, snap_tx) = ready_on_snapshot().await;
+        let (mut states, out_tx, mut out_rx, rest, snap_tx) = ready_on_snapshot().await;
         // Событие начинается после снимка (U > lastUpdateId) — дыра.
         handle_ws_event(
             &depth(1003, 1008, 1002),
@@ -1126,12 +1236,24 @@ mod first_event_tests {
             &out_tx,
             &rest,
             &snap_tx,
+            SnapshotDepth::default(),
         )
         .await
         .unwrap();
         let st = &states[&ston()];
         assert!(!st.book.ready, "дыра после снимка не вызвала re-sync");
         assert_eq!(st.resync_count, 1);
+        // Книга потребителя объявлена несшитой раньше любого эмита.
+        match out_rx.try_recv() {
+            Ok(BookEvent::Stale {
+                symbols, reason, ..
+            }) => {
+                assert_eq!(symbols, vec![ston()]);
+                assert_eq!(reason, StaleReason::SequenceGap);
+            }
+            other => panic!("ждали Stale, пришло {other:?}"),
+        }
+        assert!(out_rx.try_recv().is_err(), "книга эмитнута до ресинка");
     }
 
     #[tokio::test]
@@ -1143,6 +1265,7 @@ mod first_event_tests {
             &out_tx,
             &rest,
             &snap_tx,
+            SnapshotDepth::default(),
         )
         .await
         .unwrap();
@@ -1153,6 +1276,7 @@ mod first_event_tests {
             &out_tx,
             &rest,
             &snap_tx,
+            SnapshotDepth::default(),
         )
         .await
         .unwrap();
@@ -1204,5 +1328,41 @@ mod idle_tests {
             .await
             .expect("молчащее соединение не переподключено")
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod disconnect_tests {
+    //! Отметка обрыва в сыром канале: сервер отдал кадр и закрыл
+    //! соединение — стрим даёт кадр, затем `WsFrame::Disconnected`.
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn closed_connection_yields_data_then_disconnect_mark() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            ws.send(Message::text(r#"{"e":"depthUpdate"}"#))
+                .await
+                .unwrap();
+            ws.close(None).await.unwrap();
+            // Реконнект клиента повиснет в очереди accept — тесту он не нужен.
+            std::future::pending::<()>().await;
+        });
+
+        let mut stream = subscribe_and_stream(&format!("ws://{addr}"), Vec::new())
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("первый кадр не пришёл");
+        assert!(matches!(first, Some(WsFrame::Data(_))));
+        let mark = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("отметка обрыва не пришла");
+        assert!(matches!(mark, Some(WsFrame::Disconnected)));
     }
 }

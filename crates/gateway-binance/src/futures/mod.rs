@@ -1,7 +1,8 @@
 pub mod mapper;
-mod rest;
+pub(crate) mod rest;
 pub mod ws;
 
+use crate::SnapshotDepth;
 use async_trait::async_trait;
 use gateway_core::*;
 
@@ -13,6 +14,8 @@ pub struct BinanceFutures {
     /// Which contract types `exchange_info()` returns. Default —
     /// crypto perps only; see [`ContractFilter`].
     contract_filter: ContractFilter,
+    /// Глубина REST-снимка книг `stream_orderbooks_batch`.
+    snapshot_depth: SnapshotDepth,
 }
 
 impl BinanceFutures {
@@ -22,6 +25,7 @@ impl BinanceFutures {
             config,
             rest,
             contract_filter: ContractFilter::default(),
+            snapshot_depth: SnapshotDepth::default(),
         }
     }
 
@@ -33,6 +37,14 @@ impl BinanceFutures {
     /// in `exchange_info()`. Quarterly futures stay excluded either way.
     pub fn with_contract_filter(mut self, filter: ContractFilter) -> Self {
         self.contract_filter = filter;
+        self
+    }
+
+    /// Глубина REST-снимка, с которого собирается книга
+    /// `stream_orderbooks_batch` (по умолчанию 1000): снимок мельче —
+    /// бутстрап быстрее, см. [`SnapshotDepth`].
+    pub fn with_snapshot_depth(mut self, depth: SnapshotDepth) -> Self {
+        self.snapshot_depth = depth;
         self
     }
 }
@@ -84,7 +96,16 @@ impl Exchange for BinanceFutures {
     }
 
     async fn stream_orderbooks_batch(&self, symbols: &[Symbol]) -> Result<BoxStream<OrderBook>> {
-        ws::stream_orderbooks_combined(&self.config, symbols).await
+        Ok(books_only(
+            self.stream_orderbook_events_batch(symbols).await?,
+        ))
+    }
+
+    async fn stream_orderbook_events_batch(
+        &self,
+        symbols: &[Symbol],
+    ) -> Result<BoxStream<BookEvent>> {
+        ws::stream_orderbook_events_combined(&self.config, symbols, self.snapshot_depth).await
     }
 
     async fn stream_trades_batch(&self, symbols: &[Symbol]) -> Result<BoxStream<Trade>> {

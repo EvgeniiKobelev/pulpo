@@ -65,12 +65,13 @@ async fn subscribe_and_stream_inner(
     periodic_resub: bool,
     mut resub_rx: Option<mpsc::UnboundedReceiver<serde_json::Value>>,
 ) -> Result<BoxStream<serde_json::Value>> {
-    let (ws_stream, _) = connect_timeout(connect_async(WS_URL))
-        .await
-        .map_err(|e| GatewayError::WebSocket {
-            exchange: ExchangeId::BitgetFutures,
-            message: e.to_string(),
-        })?;
+    let (ws_stream, _) =
+        connect_timeout(connect_async(WS_URL))
+            .await
+            .map_err(|e| GatewayError::WebSocket {
+                exchange: ExchangeId::BitgetFutures,
+                message: e.to_string(),
+            })?;
 
     let (mut write, read) = ws_stream.split();
 
@@ -333,8 +334,9 @@ pub async fn stream_liquidations(
 // Batch (multi-symbol) streams — с поддержкой LocalOrderBook
 // ---------------------------------------------------------------------------
 
-/// См. spot/ws.rs::stream_orderbooks_batch — та же логика, разница только
-/// в instType=USDT-FUTURES.
+/// См. spot/ws.rs::stream_orderbook_events_batch — та же логика книги,
+/// разница только в instType=USDT-FUTURES. Отметок `BookEvent::Stale`
+/// фьючерсы не шлют (коллектор реплея их книги не пишет).
 pub async fn stream_orderbooks_batch(
     _config: &ExchangeConfig,
     symbols: &[Symbol],
@@ -605,11 +607,16 @@ async fn handle_ws_event(
         return Ok(());
     }
 
-    if seq <= state.last_seq {
+    // `pseq = 0` в update — сброс нумерации, разрыв; проверяем раньше
+    // отсечки старых дельт: новый `seq` обычно ниже книги (см. spot/ws.rs).
+    let numbering_reset = pseq == 0;
+    if !numbering_reset && seq <= state.last_seq {
         return Ok(());
     }
 
-    if pseq != state.last_seq {
+    // Перекрывающая дельта (`0 < pseq < last_seq < seq`) применяется, как у
+    // спота (см. spot/ws.rs): уровни абсолютные, книга после неё верна на seq.
+    if numbering_reset || pseq > state.last_seq {
         state.resync_count += 1;
         warn!(
             symbol = %symbol,
@@ -622,6 +629,15 @@ async fn handle_ws_event(
         state.book.ready = false;
         request_resub(state, inst_id, resub_tx, now);
         return Ok(());
+    }
+    if pseq < state.last_seq {
+        info!(
+            symbol = %symbol,
+            local_seq = state.last_seq,
+            event_pseq = pseq,
+            event_seq = seq,
+            "Bitget Futures: delta overlaps local book seq, applied"
+        );
     }
 
     state
@@ -689,9 +705,15 @@ mod gap_tests {
         }
 
         async fn feed(&mut self, ev: serde_json::Value) {
-            handle_ws_event(&ev, &mut self.states, &self.out_tx, &self.resub_tx, self.now)
-                .await
-                .expect("books event parses");
+            handle_ws_event(
+                &ev,
+                &mut self.states,
+                &self.out_tx,
+                &self.resub_tx,
+                self.now,
+            )
+            .await
+            .expect("books event parses");
         }
 
         fn emitted(&mut self) -> Vec<OrderBook> {
@@ -719,14 +741,19 @@ mod gap_tests {
         assert_eq!(h.emitted().len(), 2);
         assert!(h.resubs().is_empty());
 
-        h.feed(books("update", S0 + 5, S0 + 4, &[("4.78", "11")])).await;
+        h.feed(books("update", S0 + 5, S0 + 4, &[("4.78", "11")]))
+            .await;
         assert!(h.emitted().is_empty(), "после разрыва книга не эмитится");
         assert_eq!(h.resubs(), vec![sub_arg("books", INST)]);
         assert!(!h.state().book.ready);
 
-        h.feed(books("update", S0 + 6, S0 + 5, &[("4.78", "12")])).await;
+        h.feed(books("update", S0 + 6, S0 + 5, &[("4.78", "12")]))
+            .await;
         assert!(h.emitted().is_empty());
-        assert!(h.resubs().is_empty(), "одна переподписка на символ, пока ждём снапшот");
+        assert!(
+            h.resubs().is_empty(),
+            "одна переподписка на символ, пока ждём снапшот"
+        );
     }
 
     /// Регрессия: после разрыва снапшот переподписки исправляет книгу, и
@@ -737,7 +764,8 @@ mod gap_tests {
     async fn regression_resubscribe_snapshot_continues_chain() {
         let mut h = Harness::new();
         h.feed(books("snapshot", S0, 0, &[("4.77", "12827")])).await;
-        h.feed(books("update", S0 + 5, S0 + 4, &[("4.78", "11")])).await;
+        h.feed(books("update", S0 + 5, S0 + 4, &[("4.78", "11")]))
+            .await;
         h.emitted();
         h.resubs();
 
@@ -745,11 +773,15 @@ mod gap_tests {
         h.feed(books("snapshot", s2, 0, &[("4.77", "264")])).await;
         let diff = h.emitted();
         assert_eq!(diff.len(), 1);
-        assert!(diff[0].asks.iter().any(|l| l.price == dec!(4.77) && l.qty == dec!(264)));
+        assert!(diff[0]
+            .asks
+            .iter()
+            .any(|l| l.price == dec!(4.77) && l.qty == dec!(264)));
         assert!(h.state().book.ready);
         assert!(h.state().resub.is_none());
 
-        h.feed(books("update", s2 + 1, s2, &[("4.77", "300")])).await;
+        h.feed(books("update", s2 + 1, s2, &[("4.77", "300")]))
+            .await;
         let live = h.emitted();
         assert_eq!(live.len(), 1, "дельта после снапшота эмитится");
         assert_eq!(live[0].sequence, Some(s2 + 1));
@@ -763,7 +795,8 @@ mod gap_tests {
         let mut h = Harness::new();
         let t0 = h.now;
         h.feed(books("snapshot", S0, 0, &[("4.77", "264")])).await;
-        h.feed(books("update", S0 + 5, S0 + 4, &[("4.78", "11")])).await;
+        h.feed(books("update", S0 + 5, S0 + 4, &[("4.78", "11")]))
+            .await;
         assert_eq!(h.resubs().len(), 1);
 
         retry_stale_resubs(&mut h.states, &h.resub_tx, t0 + Duration::from_secs(5));
@@ -775,7 +808,8 @@ mod gap_tests {
         retry_stale_resubs(&mut h.states, &h.resub_tx, t0 + Duration::from_secs(30));
         assert_eq!(h.resubs().len(), 1);
 
-        h.feed(books("snapshot", S0 + 40, 0, &[("4.77", "264")])).await;
+        h.feed(books("snapshot", S0 + 40, 0, &[("4.77", "264")]))
+            .await;
         retry_stale_resubs(&mut h.states, &h.resub_tx, t0 + Duration::from_secs(300));
         assert!(h.resubs().is_empty(), "снапшот снял ожидание");
     }
@@ -788,5 +822,78 @@ mod gap_tests {
         h.feed(books("update", S0 + 1, S0, &[("4.78", "10")])).await;
         assert!(h.emitted().is_empty());
         assert_eq!(h.resubs(), vec![sub_arg("books", INST)]);
+    }
+
+    /// Регрессия: дельта, перекрывающая seq книги (`pseq < local_seq <
+    /// seq`), считалась разрывом — лишняя переподписка. Найдено на споте
+    /// (4 WARN `sequence gap` в логе коллектора 16.12.2026), механизм книги
+    /// фьючерсов тот же.
+    #[tokio::test]
+    async fn regression_overlapping_delta_is_applied() {
+        let mut h = Harness::new();
+        h.feed(books("snapshot", S0, 0, &[("4.77", "264")])).await;
+        h.emitted();
+
+        h.feed(books("update", S0 + 3, S0 - 2, &[("4.77", "300")]))
+            .await;
+        let live = h.emitted();
+        assert_eq!(live.len(), 1, "перекрывающая дельта эмитится");
+        assert_eq!(live[0].sequence, Some(S0 + 3));
+        assert!(h.resubs().is_empty(), "без переподписки");
+        assert!(h.state().book.ready);
+        assert_eq!(h.state().last_seq, S0 + 3);
+        assert_eq!(h.state().book.asks.get(&dec!(4.77)), Some(&dec!(300)));
+
+        h.feed(books("update", S0 + 4, S0 + 3, &[("4.78", "5")]))
+            .await;
+        assert_eq!(h.emitted().len(), 1, "цепочка идёт от seq дельты");
+        assert!(h.resubs().is_empty());
+    }
+
+    /// Дельта не новее книги (`seq ≤ local_seq`) пропускается: ни эмита,
+    /// ни переподписки, книга не меняется.
+    #[tokio::test]
+    async fn delta_not_newer_than_book_is_skipped() {
+        let mut h = Harness::new();
+        h.feed(books("snapshot", S0, 0, &[("4.77", "264")])).await;
+        h.emitted();
+
+        h.feed(books("update", S0, S0 - 3, &[("4.77", "1")])).await;
+        h.feed(books("update", S0 - 1, S0 - 4, &[("4.77", "2")]))
+            .await;
+        assert!(h.emitted().is_empty());
+        assert!(h.resubs().is_empty());
+        assert!(h.state().book.ready);
+        assert_eq!(h.state().last_seq, S0);
+        assert_eq!(h.state().book.asks.get(&dec!(4.77)), Some(&dec!(264)));
+    }
+
+    /// Регрессия: `pseq = 0` в update — биржа сбросила нумерацию, новый
+    /// `seq` ниже книги. Отсечка старых дельт стояла раньше проверки сброса:
+    /// посылка и все дельты новой нумерации молча отбрасывались, книга
+    /// стояла `ready` без эмитов до плановой переподписки (до 300 с). Сброс —
+    /// разрыв и переподписка при любом `seq`.
+    #[tokio::test]
+    async fn regression_update_with_zero_pseq_resubscribes() {
+        let mut h = Harness::new();
+        h.feed(books("snapshot", S0, 0, &[("4.77", "264")])).await;
+        h.emitted();
+
+        h.feed(books("update", 5, 0, &[("4.77", "300")])).await;
+        assert!(h.emitted().is_empty());
+        assert_eq!(h.resubs(), vec![sub_arg("books", INST)]);
+        assert!(!h.state().book.ready);
+
+        // Снапшот переподписки — уже в новой нумерации, цепочка идёт от него.
+        h.feed(books("snapshot", 7, 0, &[("4.77", "310")])).await;
+        assert_eq!(h.emitted().len(), 1);
+        h.feed(books("update", 8, 7, &[("4.77", "320")])).await;
+        assert_eq!(h.emitted().len(), 1, "дельта новой нумерации эмитится");
+
+        // Сброс с `seq` выше книги — тоже разрыв.
+        h.feed(books("update", 9, 0, &[("4.77", "330")])).await;
+        assert!(h.emitted().is_empty());
+        assert_eq!(h.resubs(), vec![sub_arg("books", INST)]);
+        assert!(!h.state().book.ready);
     }
 }

@@ -138,6 +138,7 @@ The base `Exchange` trait provides a unified interface for all spot and futures 
 | `stream_candles` | `async fn(&Symbol, Interval) -> Result<BoxStream<Candle>>` | Candle updates |
 | `stream_trades_batch` | `async fn(&[Symbol]) -> Result<BoxStream<Trade>>` | Multi-symbol trades (single connection) |
 | `stream_orderbooks_batch` | `async fn(&[Symbol]) -> Result<BoxStream<OrderBook>>` | Multi-symbol order books |
+| `stream_orderbook_events_batch` | `async fn(&[Symbol]) -> Result<BoxStream<BookEvent>>` | Same books plus marks, per symbol `Stale` → 0..n `Purge` → `Book`: `Stale` — from this point a book may diverge from the exchange (disconnect, sequence gap); `Purge` — the gateway cleared a non-synced book (apply as a diff, still not in sync); the next `Book` is in sync again. Default — books without marks |
 
 ### FuturesExchange trait
 
@@ -310,7 +311,7 @@ pulpo_loco/
     │       ├── traits.rs               # Exchange, ExchangeTrading, FuturesExchange traits
     │       ├── error.rs                # GatewayError
     │       ├── config.rs               # ExchangeConfig, RestConfig, WsConfig
-    │       └── stream.rs               # BoxStream, StreamEvent, Subscription
+    │       └── stream.rs               # BoxStream, WsFrame, Subscription, WS helpers
     │
     │   ── Spot & Futures ──────────────────────────────────────────────────
     │

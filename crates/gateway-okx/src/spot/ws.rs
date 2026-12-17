@@ -38,10 +38,14 @@ const SHARD_STAGGER_MS: u64 = 500;
 // ---------------------------------------------------------------------------
 
 /// Соединение + subscribe + автоматический reconnect.
+///
+/// Кадры с `data` идут как `WsFrame::Data`; на каждом обрыве, перед
+/// реконнектом, — одна отметка `WsFrame::Disconnected` (стримам без книг —
+/// `ws_data`).
 async fn subscribe_and_stream(
     url: &str,
     args: Vec<serde_json::Value>,
-) -> Result<BoxStream<serde_json::Value>> {
+) -> Result<BoxStream<WsFrame<serde_json::Value>>> {
     let url_owned = url.to_string();
 
     let (ws_stream, _) = connect_timeout(connect_async(&url_owned))
@@ -62,7 +66,7 @@ async fn subscribe_and_stream(
             message: e.to_string(),
         })?;
 
-    let (tx, rx) = mpsc::channel::<serde_json::Value>(2048);
+    let (tx, rx) = mpsc::channel::<WsFrame<serde_json::Value>>(2048);
 
     tokio::spawn(async move {
         let mut write = write;
@@ -115,7 +119,7 @@ async fn subscribe_and_stream(
                                         continue;
                                     }
                                     if json.get("data").is_some()
-                                        && tx.send(json).await.is_err()
+                                        && tx.send(WsFrame::Data(json)).await.is_err()
                                     {
                                         break 'outer;
                                     }
@@ -148,6 +152,12 @@ async fn subscribe_and_stream(
                         break;
                     }
                 }
+            }
+
+            // Отметка обрыва — после всех принятых кадров: шард объявит свои
+            // книги несшитыми до снимка переподписки.
+            if tx.send(WsFrame::Disconnected).await.is_err() {
+                break 'outer;
             }
 
             loop {
@@ -206,7 +216,9 @@ pub async fn stream_orderbook(
     config: &ExchangeConfig,
     symbol: &Symbol,
 ) -> Result<BoxStream<OrderBook>> {
-    stream_orderbooks_batch(config, std::slice::from_ref(symbol)).await
+    Ok(books_only(
+        stream_orderbook_events_batch(config, std::slice::from_ref(symbol)).await?,
+    ))
 }
 
 /// Stream real-time trades for a single symbol.
@@ -216,7 +228,7 @@ pub async fn stream_trades(
 ) -> Result<BoxStream<Trade>> {
     let inst_id = unified_to_okx(symbol);
     let arg = sub_arg("trades", &inst_id);
-    let raw_stream = subscribe_and_stream(WS_PUBLIC_URL, vec![arg]).await?;
+    let raw_stream = ws_data(subscribe_and_stream(WS_PUBLIC_URL, vec![arg]).await?);
 
     Ok(Box::pin(
         futures::stream::unfold(raw_stream, |mut stream| async move {
@@ -248,7 +260,7 @@ pub async fn stream_candles(
     let channel = interval_to_okx_ws(interval);
     let arg = sub_arg(&channel, &inst_id);
     let sym = symbol.clone();
-    let raw_stream = subscribe_and_stream(WS_BUSINESS_URL, vec![arg]).await?;
+    let raw_stream = ws_data(subscribe_and_stream(WS_BUSINESS_URL, vec![arg]).await?);
 
     Ok(Box::pin(raw_stream.filter_map(move |json| {
         let sym = sym.clone();
@@ -279,12 +291,15 @@ pub async fn stream_candles(
 /// 5. Каждый update эмитится как `OrderBook` с пришедшими уровнями
 ///    (qty=0 для удалений) — уровни уже из консистентной книги.
 /// 6. На re-sync эмитится diff между старой и новой книгой.
+/// 7. Обрыв соединения шарда — `BookEvent::Stale` всех его книг, gap —
+///    `Stale` символа. Следующий `Book` символа — книга снова сшита (снимок
+///    переподписки или REST-ресинк).
 ///
 /// Подписки шардятся по `MAX_ARGS_PER_CONNECTION` на коннект.
-pub async fn stream_orderbooks_batch(
+pub async fn stream_orderbook_events_batch(
     config: &ExchangeConfig,
     symbols: &[Symbol],
-) -> Result<BoxStream<OrderBook>> {
+) -> Result<BoxStream<BookEvent>> {
     let all_args: Vec<serde_json::Value> = symbols
         .iter()
         .map(|s| sub_arg("books", &unified_to_okx(s)))
@@ -300,7 +315,7 @@ pub async fn stream_orderbooks_batch(
     }
 
     let rest = Arc::new(OkxRest::new(config));
-    let (out_tx, out_rx) = mpsc::channel::<OrderBook>(8192);
+    let (out_tx, out_rx) = mpsc::channel::<BookEvent>(8192);
 
     for (idx, chunk) in all_args.chunks(MAX_ARGS_PER_CONNECTION).enumerate() {
         if idx > 0 {
@@ -324,7 +339,7 @@ pub async fn stream_trades_batch(
         .iter()
         .map(|s| sub_arg("trades", &unified_to_okx(s)))
         .collect();
-    let raw_stream = subscribe_and_stream(WS_PUBLIC_URL, args).await?;
+    let raw_stream = ws_data(subscribe_and_stream(WS_PUBLIC_URL, args).await?);
 
     Ok(Box::pin(
         futures::stream::unfold(raw_stream, |mut stream| async move {
@@ -389,8 +404,8 @@ struct SnapshotMsg {
 
 /// Maintain-loop одного WS-шарда.
 async fn maintain_shard(
-    mut raw: BoxStream<serde_json::Value>,
-    out_tx: mpsc::Sender<OrderBook>,
+    mut raw: BoxStream<WsFrame<serde_json::Value>>,
+    out_tx: mpsc::Sender<BookEvent>,
     rest: Arc<OkxRest>,
 ) {
     let mut states: HashMap<Symbol, SymbolState> = HashMap::new();
@@ -408,12 +423,23 @@ async fn maintain_shard(
             }
 
             ev = raw.next() => {
-                let Some(json) = ev else {
+                let Some(frame) = ev else {
                     debug!("OKX Spot maintain shard: ws stream ended");
                     return;
                 };
-                if let Err(e) = handle_ws_event(&json, &mut states, &out_tx, &rest, &snap_tx).await {
-                    debug!(error = %e, "okx spot ws event ignored");
+                match frame {
+                    WsFrame::Data(json) => {
+                        if let Err(e) = handle_ws_event(&json, &mut states, &out_tx, &rest, &snap_tx).await {
+                            debug!(error = %e, "okx spot ws event ignored");
+                        }
+                    }
+                    WsFrame::Disconnected => {
+                        // Соединение шарда оборвалось: его книги с этого момента могут расходиться
+                        // с биржей. Состояние не трогаем — переподписка пришлёт `action=snapshot`,
+                        // и книга сбросится на него.
+                        let symbols = states.keys().cloned().collect();
+                        send_stale(&out_tx, EXCHANGE, symbols, StaleReason::Disconnected).await;
+                    }
                 }
             }
 
@@ -427,7 +453,7 @@ async fn maintain_shard(
 async fn handle_ws_event(
     json: &serde_json::Value,
     states: &mut HashMap<Symbol, SymbolState>,
-    out_tx: &mpsc::Sender<OrderBook>,
+    out_tx: &mpsc::Sender<BookEvent>,
     rest: &Arc<OkxRest>,
     snap_tx: &mpsc::Sender<SnapshotMsg>,
 ) -> std::result::Result<(), &'static str> {
@@ -502,7 +528,7 @@ async fn handle_ws_event(
         } else {
             state.book.to_orderbook(EXCHANGE, symbol, event_time, TOP_LEVELS)
         };
-        let _ = out_tx.send(ob).await;
+        let _ = out_tx.send(BookEvent::Book(ob)).await;
         return Ok(());
     }
 
@@ -553,6 +579,14 @@ async fn handle_ws_event(
             asks,
             event_time,
         });
+        // До ресинка шард по символу молчит — книга потребителя не сшита.
+        send_stale(
+            out_tx,
+            EXCHANGE,
+            vec![symbol.clone()],
+            StaleReason::SequenceGap,
+        )
+        .await;
         if !state.bootstrap_in_flight {
             state.bootstrap_in_flight = true;
             spawn_bootstrap(symbol, rest.clone(), snap_tx.clone());
@@ -571,14 +605,14 @@ async fn handle_ws_event(
         timestamp_ms: event_time,
         sequence: Some(seq_id),
     };
-    let _ = out_tx.send(ob).await;
+    let _ = out_tx.send(BookEvent::Book(ob)).await;
     Ok(())
 }
 
 async fn handle_snapshot(
     snap: SnapshotMsg,
     states: &mut HashMap<Symbol, SymbolState>,
-    out_tx: &mpsc::Sender<OrderBook>,
+    out_tx: &mpsc::Sender<BookEvent>,
 ) {
     let Some(state) = states.get_mut(&snap.symbol) else {
         return;
@@ -670,7 +704,7 @@ async fn handle_snapshot(
             .book
             .to_orderbook(EXCHANGE, snap.symbol.clone(), ts, TOP_LEVELS)
     };
-    let _ = out_tx.send(ob).await;
+    let _ = out_tx.send(BookEvent::Book(ob)).await;
 }
 
 fn spawn_bootstrap(symbol: Symbol, rest: Arc<OkxRest>, snap_tx: mpsc::Sender<SnapshotMsg>) {
@@ -729,4 +763,126 @@ fn parse_level(raw: &[String]) -> Option<(Decimal, Decimal)> {
     let price = Decimal::from_str(&raw[0]).ok()?;
     let qty = Decimal::from_str(&raw[1]).ok()?;
     Some((price, qty))
+}
+
+#[cfg(test)]
+mod tests {
+    //! Отметки `Stale`: обрыв соединения — все книги шарда, разрыв
+    //! `prevSeqId` — книга символа, раньше любого эмита.
+    use super::*;
+    use tokio::net::TcpListener;
+
+    fn btc() -> Symbol {
+        Symbol::new("BTC", "USDT")
+    }
+
+    fn books(action: &str, seq_id: u64, prev_seq_id: i64) -> serde_json::Value {
+        serde_json::json!({
+            "arg": {"channel": "books", "instId": "BTC-USDT"},
+            "action": action,
+            "data": [{
+                "asks": [["101", "1", "0", "1"]],
+                "bids": [["100", "1", "0", "1"]],
+                "ts": "1",
+                "seqId": seq_id,
+                "prevSeqId": prev_seq_id
+            }]
+        })
+    }
+
+    fn rest() -> Arc<OkxRest> {
+        Arc::new(OkxRest::new(&ExchangeConfig::default()))
+    }
+
+    /// Ожидаемая отметка `Stale` по BTC.
+    fn assert_stale(event: Option<BookEvent>, reason: StaleReason) {
+        match event {
+            Some(BookEvent::Stale {
+                symbols,
+                reason: got,
+                ..
+            }) => {
+                assert_eq!(symbols, vec![btc()]);
+                assert_eq!(got, reason);
+            }
+            other => panic!("ждали Stale({reason:?}), пришло {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_marks_all_shard_books_stale() {
+        let frames: BoxStream<WsFrame<serde_json::Value>> = Box::pin(futures::stream::iter([
+            WsFrame::Data(books("snapshot", 10, -1)),
+            WsFrame::Disconnected,
+        ]));
+        let (out_tx, mut out_rx) = mpsc::channel::<BookEvent>(16);
+        // Сырой стрим кончился — шард выходит сам.
+        maintain_shard(frames, out_tx, rest()).await;
+        assert!(matches!(out_rx.recv().await, Some(BookEvent::Book(_))));
+        assert_stale(out_rx.recv().await, StaleReason::Disconnected);
+        assert!(out_rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn sequence_gap_marks_book_stale_before_any_emit() {
+        let mut states = HashMap::new();
+        let (out_tx, mut out_rx) = mpsc::channel::<BookEvent>(16);
+        // Канал снапшотов закрыт — ресинк не ходит в сеть.
+        let (snap_tx, snap_rx) = mpsc::channel::<SnapshotMsg>(1);
+        drop(snap_rx);
+        let rest = rest();
+        handle_ws_event(
+            &books("snapshot", 10, -1),
+            &mut states,
+            &out_tx,
+            &rest,
+            &snap_tx,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(out_rx.try_recv(), Ok(BookEvent::Book(_))));
+        // Книга на 10, update ссылается на 11 — пропущено звено.
+        handle_ws_event(
+            &books("update", 12, 11),
+            &mut states,
+            &out_tx,
+            &rest,
+            &snap_tx,
+        )
+        .await
+        .unwrap();
+        assert!(!states[&btc()].book.ready);
+        assert_stale(out_rx.try_recv().ok(), StaleReason::SequenceGap);
+        assert!(out_rx.try_recv().is_err(), "книга эмитнута до ресинка");
+    }
+
+    /// Сервер отдал кадр и закрыл соединение — сырой стрим даёт кадр, затем
+    /// отметку обрыва.
+    #[tokio::test]
+    async fn closed_connection_yields_data_then_disconnect_mark() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            ws.send(Message::text(books("update", 11, 10).to_string()))
+                .await
+                .unwrap();
+            ws.close(None).await.unwrap();
+            // Реконнект клиента повиснет в очереди accept — тесту он не нужен.
+            std::future::pending::<()>().await;
+        });
+
+        let mut stream = subscribe_and_stream(&format!("ws://{addr}"), Vec::new())
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("первый кадр не пришёл");
+        assert!(matches!(first, Some(WsFrame::Data(_))));
+        let mark = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("отметка обрыва не пришла");
+        assert!(matches!(mark, Some(WsFrame::Disconnected)));
+    }
 }
